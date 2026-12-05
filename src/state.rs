@@ -4,7 +4,7 @@
 //!
 //! This module defines the main application model and view state types.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::image_cache::ImageCache;
 #[cfg(not(feature = "panel-applet"))]
 use crate::menu::TidalMenuAction;
-use crate::tidal::auth::LoginRequest;
+use crate::tidal::auth::{LoginRequest, UserProfile};
 use crate::tidal::client::TidalAppClient;
 use crate::tidal::models::{
     Album, Artist, ArtistRow, ExplorePage, ExploreRow, FeedActivity, FeedRow, Mix, Playlist, SearchCategory, SearchResults,
@@ -51,6 +51,7 @@ use cosmic::widget::image::Handle;
 pub(crate) struct HandleCache {
     /// URL → (handle, last-access counter)
     map: HashMap<String, (cosmic::widget::image::Handle, Cell<u64>)>,
+    /// How many handles are kept before the least recently used is evicted.
     capacity: usize,
     /// Monotonic access counter, bumped on every `get` and `insert`.
     counter: Cell<u64>,
@@ -59,12 +60,50 @@ pub(crate) struct HandleCache {
     /// `AppModel::init`).  When `None`, [`HandleCache::get_or_request`] behaves exactly
     /// like [`Self::get`].
     request_tx: Option<tokio::sync::mpsc::Sender<String>>,
+    /// The URLs that could not be loaded, and when that was found out. One
+    /// of these is not asked for again until [`IMAGE_RETRY_AFTER`] has
+    /// passed: see [`Self::note_failed`].
+    failed: HashMap<String, Instant>,
+    /// The URLs asked for since a load last ended, so that a row asks once
+    /// and not once a frame: see [`Self::get_or_request`].
+    asked: RefCell<HashSet<String>>,
 }
+
+/// How long a picture that could not be loaded is left alone before a row
+/// that shows it may ask for it again. Long enough that a picture the server
+/// refuses costs one request a minute and not one a frame; short enough that
+/// pictures come back by themselves after the network does.
+pub(crate) const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 impl HandleCache {
     /// Create a new cache that holds at most `capacity` entries.
     pub(crate) fn new(capacity: usize) -> Self {
-        Self { map: HashMap::with_capacity(capacity), capacity, counter: Cell::new(0), request_tx: None }
+        Self {
+            map: HashMap::with_capacity(capacity),
+            capacity,
+            counter: Cell::new(0),
+            request_tx: None,
+            failed: HashMap::new(),
+            asked: RefCell::default(),
+        }
+    }
+
+    /// Record that `key` could not be loaded, at `now`.
+    ///
+    /// Rows may ask again once a load has ended ([`Self::get_or_request`]),
+    /// and a picture that cannot be had would be asked for, fetched and
+    /// refused over and over. So a failure is remembered, and the picture
+    /// is left alone for [`IMAGE_RETRY_AFTER`].
+    pub(crate) fn note_failed(&mut self, key: String, now: Instant) {
+        self.failed.retain(|_, at| now.saturating_duration_since(*at) < IMAGE_RETRY_AFTER);
+        self.failed.insert(key, now);
+        self.asked.get_mut().clear();
+    }
+
+    /// Whether `key` failed to load less than [`IMAGE_RETRY_AFTER`] before
+    /// `now`.
+    fn failed_recently(&self, key: &str, now: Instant) -> bool {
+        self.failed.get(key).is_some_and(|at| now.saturating_duration_since(*at) < IMAGE_RETRY_AFTER)
     }
 
     /// Install the channel that [`Self::get_or_request`] uses to request lazy
@@ -96,20 +135,43 @@ impl HandleCache {
     /// [`Self::set_request_tx`].
     ///
     /// Renderers should call this instead of [`Self::get`] for any thumbnail
-    /// they want lazy-loaded; the request is deduplicated at the
-    /// `handle_load_image` level so flooding from re-renders is harmless.
+    /// they want lazy-loaded.
+    ///
+    /// A row is built again whenever the view is, and so calls this again
+    /// while its picture is on its way. It must not ask each time: an ask
+    /// is a message, a message makes the view be built again, and the row
+    /// would ask again, a frame at a time, for as long as the picture takes.
+    /// That is a busy loop, and worse than wasteful: a virtual list passes
+    /// no clicks to its rows between its view being rebuilt and its next
+    /// draw, so while the loop runs the rows cannot be clicked.
+    ///
+    /// So a URL is asked for once, and again only after some load has ended
+    /// ([`Self::insert`], [`Self::note_failed`]): that is when an ask that
+    /// was turned away for want of a free slot can be taken, and the
+    /// message that ends a load rebuilds the view, so the rows are there to
+    /// ask. A picture that recently failed to load is not asked for at all.
     pub(crate) fn get_or_request(&self, key: &str) -> Option<&cosmic::widget::image::Handle> {
+        self.get_or_request_at(key, Instant::now())
+    }
+
+    /// [`Self::get_or_request`], with the time it is.
+    pub(crate) fn get_or_request_at(&self, key: &str, now: Instant) -> Option<&cosmic::widget::image::Handle> {
         if let Some(handle) = self.get(key) {
             return Some(handle);
         }
         if !key.is_empty()
+            && !self.failed_recently(key, now)
+            && !self.asked.borrow().contains(key)
             && let Some(tx) = &self.request_tx
         {
             // Fails when the queue is full, which is the point: a layout pass
             // asks for every row in the list, and only the visible ones will ask
-            // again. Also fails if the receiver was dropped, which does not happen
-            // in normal operation. Either way there is nothing to do.
-            let _ = tx.try_send(key.to_string());
+            // again (an ask that was not taken is not remembered). Also fails if
+            // the receiver was dropped, which does not happen in normal
+            // operation. Either way there is nothing to do.
+            if tx.try_send(key.to_string()).is_ok() {
+                self.asked.borrow_mut().insert(key.to_string());
+            }
         }
         None
     }
@@ -123,6 +185,9 @@ impl HandleCache {
     pub(crate) fn insert(&mut self, key: String, value: cosmic::widget::image::Handle) {
         let new_counter = self.counter.get().wrapping_add(1);
         self.counter.set(new_counter);
+        self.failed.remove(&key);
+        // A load has ended: whoever is still without a picture may ask again.
+        self.asked.get_mut().clear();
 
         // Update existing entry in place — also counts as a touch.
         if let Some(entry) = self.map.get_mut(&key) {
@@ -158,6 +223,7 @@ const DISCRETE_REPEAT_WINDOW: Duration = Duration::from_millis(25);
 
 /// A discrete scroll event, kept to recognise the duplicate that follows it.
 struct Discrete {
+    /// When it arrived.
     at: Instant,
     /// The line count it carried; a duplicate carries the same one.
     y: f32,
@@ -214,10 +280,21 @@ pub struct AppModel {
     /// The popup id (only used in `panel-applet` mode; always `None` in standalone).
     #[cfg_attr(not(feature = "panel-applet"), allow(dead_code))]
     pub(crate) popup: Option<Id>,
+    /// The popup the compositor has configured: `popup`, once its first
+    /// configure has arrived. Until then its list reports no scrolling (see
+    /// [`AppModel::list_reports_scroll`]).
+    #[cfg_attr(not(feature = "panel-applet"), allow(dead_code))]
+    pub(crate) configured_popup: Option<Id>,
     /// Configuration data that persists between application runs.
     pub(crate) config: Config,
     /// The TIDAL client
     pub(crate) tidal_client: Arc<Mutex<TidalAppClient>>,
+    /// Who is signed in, if anyone is: a copy of the profile the client
+    /// holds, taken when a session is restored or a login completes and
+    /// dropped on logout. The settings read it from here, because reading it
+    /// from the client means taking the client's lock on the UI thread, which
+    /// waits for whatever request is in flight.
+    pub(crate) user_profile: Option<UserProfile>,
     /// Current view state
     pub(crate) view_state: ViewState,
     /// Pending PKCE login (during the login flow)
@@ -245,6 +322,7 @@ pub struct AppModel {
     /// rows (clicking one plays the category from there). Rebuilt with
     /// `search_rows` so rendering doesn't clone them every frame.
     pub(crate) search_tracks_arc: Arc<[Track]>,
+    /// The loaded search videos, likewise.
     pub(crate) search_videos_arc: Arc<[Track]>,
     /// User playlists
     pub(crate) user_playlists: Vec<Playlist>,
@@ -550,7 +628,9 @@ impl AppModel {
 /// back (see `AppModel::handle_navigate_back`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NavEntry {
+    /// The view to go back to.
     pub view: ViewState,
+    /// How far its list was scrolled when it was left, in pixels from the top.
     pub list_offset: f32,
 }
 
@@ -618,6 +698,97 @@ pub enum ViewState {
     SharePrompt(String, String, Option<String>, Option<String>, bool),
     /// "Add to playlist" picker for the track in `AppModel::add_to_playlist`
     AddToPlaylist,
+}
+
+#[cfg(test)]
+mod handle_cache_tests {
+    use super::{HandleCache, IMAGE_RETRY_AFTER};
+    use cosmic::widget::image::Handle;
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc::{Receiver, channel};
+
+    fn cache(queue: usize) -> (HandleCache, Receiver<String>) {
+        let (tx, rx) = channel(queue);
+        let mut cache = HandleCache::new(8);
+        cache.set_request_tx(tx);
+        (cache, rx)
+    }
+
+    fn asked(rx: &mut Receiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn pixel() -> Handle {
+        Handle::from_rgba(1, 1, vec![0; 4])
+    }
+
+    #[test]
+    fn a_missing_picture_is_asked_for_once_however_often_its_row_is_built() {
+        let (cache, mut rx) = cache(8);
+        for _ in 0..5 {
+            assert!(cache.get_or_request("a").is_none());
+        }
+        assert_eq!(asked(&mut rx), ["a"]);
+    }
+
+    #[test]
+    fn rows_ask_again_once_a_load_has_ended() {
+        let (mut cache, mut rx) = cache(8);
+        cache.get_or_request("a");
+        cache.get_or_request("b");
+        assert_eq!(asked(&mut rx), ["a", "b"]);
+
+        // "a" arrives. "b" may have been turned away, so it asks again;
+        // "a" is there and does not.
+        cache.insert("a".into(), pixel());
+        assert!(cache.get_or_request("a").is_some());
+        cache.get_or_request("b");
+        cache.get_or_request("b");
+        assert_eq!(asked(&mut rx), ["b"]);
+    }
+
+    #[test]
+    fn an_ask_the_queue_had_no_room_for_is_made_again() {
+        let (cache, mut rx) = cache(1);
+        cache.get_or_request("a");
+        cache.get_or_request("b");
+        assert_eq!(asked(&mut rx), ["a"]);
+        cache.get_or_request("b");
+        assert_eq!(asked(&mut rx), ["b"]);
+    }
+
+    #[test]
+    fn a_picture_that_failed_is_left_alone_for_a_while_and_then_asked_for() {
+        let (mut cache, mut rx) = cache(8);
+        let failed_at = Instant::now();
+        cache.get_or_request_at("a", failed_at);
+        assert_eq!(asked(&mut rx), ["a"]);
+        cache.note_failed("a".into(), failed_at);
+
+        let soon = failed_at + IMAGE_RETRY_AFTER - Duration::from_secs(1);
+        cache.get_or_request_at("a", soon);
+        // Its failing lets the others ask, as any load ending does.
+        cache.get_or_request_at("b", soon);
+        assert_eq!(asked(&mut rx), ["b"]);
+
+        cache.get_or_request_at("a", failed_at + IMAGE_RETRY_AFTER);
+        assert_eq!(asked(&mut rx), ["a"]);
+    }
+
+    #[test]
+    fn a_picture_that_arrives_after_failing_is_no_longer_failed() {
+        let (mut cache, mut rx) = cache(8);
+        let now = Instant::now();
+        cache.note_failed("a".into(), now);
+        cache.insert("a".into(), pixel());
+        assert!(cache.get_or_request_at("a", now).is_some());
+        // Evicted later, it is asked for like any other.
+        for i in 0..8 {
+            cache.insert(format!("other{i}"), pixel());
+        }
+        assert!(cache.get_or_request_at("a", now).is_none());
+        assert_eq!(asked(&mut rx), ["a"]);
+    }
 }
 
 #[cfg(test)]

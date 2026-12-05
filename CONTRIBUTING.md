@@ -62,15 +62,25 @@ won't tell you that a popup looks wrong.
 | `src/views/`          | Everything rendered, applet popup and standalone alike        |
 | `src/cache/`          | Embedded database behind the view and image caches            |
 | `src/audio/`          | FFT spectrum analysis for the visualizer                      |
+| `src/guide/`          | The guide: how it all fits together. Documentation only       |
 | `mare-video-window/`  | Out-of-process video window (a separate workspace member)      |
 | `i18n/`               | Fluent translations, one directory per locale                 |
 | `tests/`              | Integration tests                                             |
 | `fuzz/`               | cargo-fuzz targets (its own workspace)                        |
 
+The [guide](https://glima.github.io/mare-player/doc/cosmic_applet_mare/guide/)
+is the place to start reading: architecture, flows, the playback engine,
+what is asked of TIDAL, and the decisions the code keeps to. It is made of
+doc comments in `src/guide/` that link the functions they describe, so a
+change that renames or removes one fails `just check` until the page is
+brought up to date. Do that in the same change, and when a change makes a
+sentence or a diagram there untrue, correct it too: nothing checks those
+but a reader.
+
 ## Before opening a pull request
 
 ```sh
-just check          # clippy -D warnings, unused deps, security audit, i18n
+just check          # clippy -D warnings, unused deps, docs, security audit, i18n
 just test-matrix    # tests for both feature sets
 cargo fmt --all     # or `just fmt`
 ```
@@ -85,6 +95,20 @@ cargo fmt --all     # or `just fmt`
 - **`cargo machete`** fails on dependencies nothing imports.
 - **`cog check`** fails on a commit message that isn't a Conventional
   Commit — see below.
+- **Everything is documented.** Clippy fails on an item without a doc
+  comment, private ones included (`missing_docs`,
+  `clippy::missing_docs_in_private_items`): modules, types, fields, enum
+  variants, functions, constants. Say what the thing is for, not what its
+  name already says. Test code is exempt.
+- **`just doc`** fails on any rustdoc warning, most often a doc link to an
+  item that was renamed or removed. Fix the link (or the sentence) in the
+  same change.
+- **`just doc-links`** fails on a link to a section of a page
+  (`crate::guide::flows#skipping-fast`) that has no such section; rustdoc
+  doesn't check those. It usually means a heading was reworded.
+- **`just mermaid-check`** fails on a diagram in a doc comment that doesn't
+  parse; rustdoc itself builds those without a word. It needs Node.js and
+  `npm ci --prefix tools/mermaid-check`, and is skipped without them.
 - **`cargo deny check licenses`** fails on a dependency whose licence
   isn't GPL-3.0-compatible — see below.
 - **`cargo audit`** fails on advisories. If an advisory is unreachable or
@@ -97,7 +121,7 @@ cargo fmt --all     # or `just fmt`
 Also useful:
 
 ```sh
-just doc            # rustdoc with private items; should be warning-free
+just doc-open       # rustdoc with private items and drawn diagrams, in the browser
 just coverage       # llvm-cov summary
 just bloat-check    # where binary size goes
 just test-verbose   # test output as it runs

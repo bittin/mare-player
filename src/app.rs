@@ -29,7 +29,7 @@ pub use crate::state::{AppModel, ViewState};
 
 /// How many thumbnail requests may be waiting to be dispatched at once.
 /// Roughly two screenfuls of rows.
-const THUMBNAIL_REQUEST_QUEUE: usize = 24;
+pub(crate) const THUMBNAIL_REQUEST_QUEUE: usize = 24;
 
 impl cosmic::Application for AppModel {
     type Executor = cosmic::executor::Default;
@@ -86,8 +86,8 @@ impl cosmic::Application for AppModel {
         let image_cache_max_mb = config.image_cache_max_mb;
         let saved_volume = config.volume_level.clamp(0.0, 1.0);
 
-        // The TidalAppClient is built up-front (it owns the DASH-manifest disk
-        // cache and is shared via an Arc). Play history is loaded from the
+        // The TidalAppClient is built up-front and shared via an Arc. Play
+        // history is loaded from the
         // cache database asynchronously once it opens (see
         // `Message::CacheDbReady`); it starts empty here.
         let client = TidalAppClient::new();
@@ -104,7 +104,9 @@ impl cosmic::Application for AppModel {
             core,
             config,
             popup: None,
+            configured_popup: None,
             tidal_client: Arc::new(Mutex::new(client)),
+            user_profile: None,
             play_history,
             track_list_arc: Arc::from([]),
             history_filter_visible: false,
@@ -410,6 +412,10 @@ impl cosmic::Application for AppModel {
             subs.push(time::every(std::time::Duration::from_millis(interval)).map(|_| Message::PlaybackTick));
         }
 
+        // When the popup's surface is configured: see `list_reports_scroll`.
+        #[cfg(feature = "panel-applet")]
+        subs.push(cosmic::iced::window::open_events().map(Message::PopupOpened));
+
         // Screenshot hotkey: Ctrl+Shift+S
         subs.push(cosmic::iced::keyboard::listen().filter_map(|event| match event {
             cosmic::iced::keyboard::Event::KeyPressed { key, modifiers, .. } if modifiers.control() && modifiers.shift() => {
@@ -481,8 +487,9 @@ impl cosmic::Application for AppModel {
         // Lazy thumbnail-load subscription: drain the bounded channel that
         // `HandleCache::get_or_request` fills and dispatch `LoadImage` per URL.
         // `handle_load_image` dedupes against `pending_image_loads` and
-        // `loaded_images` and caps how many run at once, so a re-render that
-        // asks for every row costs a few lookups.
+        // `loaded_images` and caps how many run at once. Each `LoadImage`
+        // rebuilds the view all the same, which is why a row asks once and
+        // not on every build (`HandleCache::get_or_request`).
         if let Some(rx) = &self.thumbnail_request_rx {
             struct ThumbRx(Arc<Mutex<tokio::sync::mpsc::Receiver<String>>>);
 
@@ -571,6 +578,7 @@ impl cosmic::Application for AppModel {
             // Log image loads at trace level (too frequent, dumps huge byte arrays)
             Message::LoadImage(_)
             | Message::ImageLoaded(_, _, _, _)
+            | Message::ImageLoadFailed(_)
             | Message::PlaylistThumbnailGenerated(_, _, _, _)
             | Message::GeneratePlaylistThumbnails
             | Message::ScreenshotCaptured(_) => {
@@ -623,6 +631,17 @@ impl cosmic::Application for AppModel {
                 }
                 Err(e) => tracing::info!("update() received: VideoUrlReceived(Err: {e})"),
             },
+            // These carry the signed-in user's profile (name, email), which
+            // has no place in a log that ends up in bug reports.
+            Message::SessionRestored(res) => match res {
+                Ok(Some(_)) => tracing::info!("update() received: SessionRestored(Ok(restored))"),
+                Ok(None) => tracing::info!("update() received: SessionRestored(Ok(no session))"),
+                Err(e) => tracing::info!("update() received: SessionRestored(Err: {e})"),
+            },
+            Message::LoginComplete(res) => match res {
+                Ok(_) => tracing::info!("update() received: LoginComplete(Ok)"),
+                Err(e) => tracing::info!("update() received: LoginComplete(Err: {e})"),
+            },
             // Log important messages at info level
             msg => tracing::info!("update() received: {:?}", msg),
         }
@@ -640,6 +659,10 @@ impl cosmic::Application for AppModel {
             Message::TogglePopup => self.handle_toggle_popup(),
             Message::PopupClosed(id) => {
                 self.handle_popup_closed(id);
+                Task::none()
+            }
+            Message::PopupOpened(id) => {
+                self.handle_popup_opened(id);
                 Task::none()
             }
             Message::ShowMain => {
@@ -908,6 +931,10 @@ impl cosmic::Application for AppModel {
             Message::LoadImage(url) => self.handle_load_image(url),
             Message::ImageLoaded(url, width, height, pixels) => {
                 self.handle_image_loaded(url, width, height, pixels);
+                Task::none()
+            }
+            Message::ImageLoadFailed(url) => {
+                self.handle_image_load_failed(url);
                 Task::none()
             }
 

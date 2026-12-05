@@ -12,8 +12,8 @@
 //! This type owns the child process and the pipe to its stdin. A background
 //! thread reads the child's stdout (one event per line) and forwards each line
 //! over an [`tokio::sync::mpsc::UnboundedSender`] that the app drains via a
-//! subscription. See `docs/video-popout-plan.md` and the companion crate
-//! `mare-video-window` for the line protocol.
+//! subscription. The line protocol is described in the companion crate,
+//! `mare-video-window` (`mare-video-window/src/main.rs`).
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -23,7 +23,9 @@ use tokio::sync::mpsc::UnboundedSender;
 /// A running `mare-video-window` child process and the writer half of its
 /// stdin pipe. Dropping (or [`kill`](Self::kill)ing) it terminates the child.
 pub struct VideoWindowChild {
+    /// The running process, kept to kill and reap it.
     child: Child,
+    /// Its stdin, which commands are written to a line at a time.
     stdin: ChildStdin,
 }
 

@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 
 use crate::config::{AudioQuality, Config, LogLevel, SortKey};
 use crate::handlers::data::playlists::PlaylistAdd;
-use crate::tidal::auth::LoginRequest;
+use crate::tidal::auth::{LoginRequest, UserProfile};
 use crate::tidal::client::{PlaybackFailure, PlaybackUrl};
 use crate::tidal::models::{
     Album, Artist, ExplorePage, ExploreTarget, FeedActivity, Mix, PlaybackSource, Playlist, SearchCategory, SearchResults, Track,
@@ -34,6 +34,9 @@ pub enum Message {
     TogglePopup,
     /// Popup window was closed (applet only; no-op in standalone mode).
     PopupClosed(Id),
+    /// A window got its first configure from the compositor (applet: the
+    /// popup, if it is this one; no-op in standalone mode).
+    PopupOpened(Id),
 
     // Subscription/background events
     /// Subscription channel event (used for startup)
@@ -61,10 +64,11 @@ pub enum Message {
     LoginUriServiceStarted(Result<Arc<Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>>, String>),
     /// The browser handed us a `tidal://login/auth?code=…` URI
     LoginCallbackUri(String),
-    /// Login flow completed
-    LoginComplete(Result<(), String>),
-    /// Session restore attempted
-    SessionRestored(Result<bool, String>),
+    /// The login flow completed: who signed in, or why it failed.
+    LoginComplete(Result<UserProfile, String>),
+    /// A session restore was attempted: who the restored session is for,
+    /// `None` if there was no session to restore, or why it failed.
+    SessionRestored(Result<Option<UserProfile>, String>),
     /// Log out the user
     Logout,
 
@@ -327,6 +331,8 @@ pub enum Message {
     // Image loading
     /// Image loaded (url, width, height, rgba_pixels)
     ImageLoaded(String, u32, u32, Vec<u8>),
+    /// The image at this URL could not be loaded: fetched, or decoded.
+    ImageLoadFailed(String),
     /// Request to load an image (url)
     LoadImage(String),
 

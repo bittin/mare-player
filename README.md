@@ -325,13 +325,17 @@ A [justfile](./justfile) provides all common workflows:
 | `just run-debug` | Build and run applet (debug profile) |
 | `just run-standalone` | Build and run standalone (release) |
 | `just run-standalone-debug` | Build and run standalone (debug) |
-| `just check` | Clippy lint check |
+| `just check` | Formatting, clippy (both builds; every item documented), unused dependencies, commit messages, the docs with their links and diagrams, licences, security advisories, translations |
 | `just test` | Run tests with cargo-nextest (falls back to cargo test) |
 | `just test-verbose` | Tests with immediate stdout/stderr output |
 | `just coverage` | HTML + LCOV coverage report via cargo-llvm-cov |
 | `just coverage-summary` | Text-only coverage summary |
-| `just doc` | Build docs (including private items) |
-| `just doc-open` | Build docs and open in browser |
+| `just doc` | Build the docs for both crates (private items included, diagrams drawn); any rustdoc warning is an error |
+| `just doc-open` | Build the docs and open them in the browser |
+| `just doc-links` | Check the links to sections in the built docs, which rustdoc doesn't |
+| `just mermaid-check` | Parse the diagrams in the doc comments (needs Node.js and `npm ci --prefix tools/mermaid-check`) |
+| `just site` | Assemble the website, with the docs under `doc/`, into `target/site` |
+| `just site-open` | Assemble the website, serve it locally and open it in the browser |
 | `just bloat-check` | Analyze binary size by crate/function |
 | `just stats` | Code statistics via tokei |
 | `just install` | Install applet system-wide |
@@ -358,8 +362,16 @@ change applies immediately, no restart.
 
 ## Project Structure
 
+How the player is put together is written down in its **guide**: the
+architecture, what happens step by step, the playback engine, what is asked
+of TIDAL, the decisions behind it and how it is tested, with diagrams. It
+lives in the source (`src/guide/`) and is published with the rest of the API
+docs at <https://glima.github.io/mare-player/doc/>; `just doc-open` builds
+the same pages locally.
+
 ```
 src/
+├── guide/          # The guide: documentation only, no code
 ├── playback/       # GStreamer engine (MediaPlayer): audio + video playbin, replay-gain volume, tee'd PCM tap, RGBA video appsink, gapless
 ├── audio/          # FFT spectrum analyzer (fed by the playback PCM tap)
 ├── tidal/          # TIDAL API client, PKCE auth, player queue, MPRIS2 D-Bus interface

@@ -34,7 +34,7 @@ const VIDEO_LOADING_HEIGHT: f32 = 180.0;
 
 /// How long the video-mode overlay controls stay visible after the last
 /// pointer interaction before fading out.
-const VIDEO_CONTROLS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const VIDEO_CONTROLS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Shorten an error string for display in the banner.
 ///
@@ -66,7 +66,9 @@ fn concise_error(error: &str) -> String {
 /// word, such as a confirmation or an available update (green).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BannerKind {
+    /// Something went wrong. Red.
     Error,
+    /// A confirmation, or an available update. Green.
     Info,
 }
 

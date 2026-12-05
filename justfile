@@ -89,7 +89,10 @@ check *args:
     set -euo pipefail
     echo "Checking formatting..."
     cargo fmt --all -- --check
-    cargo clippy --all-features {{ args }} -- -W dead_code -D warnings
+    cargo clippy --workspace --all-features {{ args }} -- -W dead_code -D warnings
+    # --all-features compiles out what only the standalone build has (its
+    # header menu, its window layout), so that is linted on its own.
+    cargo clippy --no-default-features --features wgpu {{ args }} -- -W dead_code -D warnings
     # Clippy above deliberately omits --all-targets: the production lint set
     # (unwrap_used, indexing_slicing, …) is wrong for test code. That leaves
     # integration tests uncompiled, so build them here — a signature change in
@@ -112,6 +115,14 @@ check *args:
     else
         echo "cocogitto not found, skipping commit-message check (install with: cargo install cocogitto)"
     fi
+    echo "Checking that the documentation builds..."
+    # Fails on a doc link to an item that was renamed or removed, which is
+    # what keeps the documentation from describing code that is gone.
+    just doc
+    echo "Checking the section links in the documentation..."
+    just doc-links
+    echo "Checking the diagrams in the documentation..."
+    just mermaid-check
     echo "Checking dependency licences..."
     if command -v cargo-deny >/dev/null 2>&1; then
         # Allow list and exceptions live in deny.toml. The project is
@@ -237,28 +248,77 @@ coverage-summary:
         -- --test-threads="$THREADS"
     cargo llvm-cov report --summary-only
 
-# Build documentation (including private items)
+# What rustdoc is told when building the documentation: put the script that
+# draws the diagrams in every page's head (docs/rustdoc-header.html, a path
+# relative to the workspace root, where cargo runs rustdoc for both crates),
+# and treat any warning, such as a link to an item that no longer exists, as
+# an error.
+rustdocflags := '--html-in-header docs/rustdoc-header.html -D warnings'
+
+# Build documentation (private items included, both crates), with its diagrams drawn
 doc *args:
-    cargo doc --document-private-items --no-deps {{ args }}
+    RUSTDOCFLAGS='{{ rustdocflags }}' cargo doc --workspace --document-private-items --no-deps {{ args }}
 
 # Build documentation and open in browser
 doc-open: (doc '--open')
 
+# Check the links to sections (`page#section`) in the built documentation, which rustdoc does not
+doc-links:
+    python3 tools/doc-links/check.py "{{ cargo-target-dir / 'doc' }}" cosmic_applet_mare mare_video_window
+
+# Parse the Mermaid diagrams in the doc comments, which rustdoc builds without reading
+mermaid-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v node >/dev/null 2>&1; then
+        echo "node not found, skipping the diagram check (install Node.js 20 or newer)"
+    elif [ ! -d tools/mermaid-check/node_modules ]; then
+        echo "tools/mermaid-check has no node_modules, skipping the diagram check (install with: npm ci --prefix tools/mermaid-check)"
+    else
+        node tools/mermaid-check/check.mjs src mare-video-window/src
+    fi
+
 # Assemble the project website (site/ plus artwork from resources/) into
-# target/site, exactly as the Pages workflow publishes it. The download
-# table is filled from the latest GitHub release when `gh` can reach it,
-# and falls back to a link to the release page otherwise. Preview with
-# `python3 -m http.server --directory target/site 8000`.
-site out=(cargo-target-dir / 'site'):
+# target/site, exactly as the Pages workflow publishes it: the pages, the
+# documentation `just doc` builds under doc/, and the download table filled
+# from the latest GitHub release when `gh` can reach it (a link to the
+# release page otherwise). `just site-open` shows it.
+site out=(cargo-target-dir / 'site'): doc
     #!/usr/bin/env bash
     set -euo pipefail
     rm -rf "{{ out }}"
     mkdir -p "{{ out }}/assets"
     cp site/index.html site/style.css "{{ out }}/"
     cp resources/icon.svg resources/screenshot_applet.png resources/screenshot_standalone.png "{{ out }}/assets/"
+    # The documentation, as rustdoc wrote it. It covers two crates and has
+    # no page of its own at the top, so doc/ goes to the player's.
+    cp -r "{{ cargo-target-dir / 'doc' }}" "{{ out }}/doc"
+    printf '%s\n' '<!doctype html><meta charset="utf-8"><title>Maré Player documentation</title>' \
+        '<meta http-equiv="refresh" content="0; url=cosmic_applet_mare/index.html">' \
+        '<link rel="canonical" href="cosmic_applet_mare/index.html">' \
+        '<a href="cosmic_applet_mare/index.html">The documentation</a>' > "{{ out }}/doc/index.html"
     { gh release view --repo glima/mare-player --json tagName,url,assets 2>/dev/null || true; } \
         | python3 site/downloads.py "{{ out }}/index.html"
     echo "Site assembled in {{ out }}"
+
+# Assemble the website, serve it on this machine and open it in the browser. Ctrl+C stops serving.
+site-open port='8000': site
+    #!/usr/bin/env python3
+    import functools, http.server, subprocess, sys
+
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory="{{ cargo-target-dir / 'site' }}")
+    try:
+        # Bound before the browser is sent there, so it finds it listening.
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", {{ port }}), handler)
+    except OSError as error:
+        sys.exit(f"could not serve on port {{ port }} ({error.strerror}): try `just site-open 8001`")
+    url = "http://127.0.0.1:{{ port }}/"
+    print(f"Serving {url} (Ctrl+C stops)")
+    subprocess.run(["xdg-open", url], check=False)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 # Run the application for testing purposes
 run *args:

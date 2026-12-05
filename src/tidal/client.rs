@@ -37,7 +37,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
 /// Safety margin before token expiry to trigger refresh (5 minutes)
-const TOKEN_REFRESH_MARGIN_SECS: u64 = 300;
+pub(crate) const TOKEN_REFRESH_MARGIN_SECS: u64 = 300;
 
 /// Format a duration in seconds for human-readable log output.
 /// Shows hours (e.g. "4.0h") when ≥ 60 min, otherwise minutes (e.g. "5min").
@@ -157,9 +157,12 @@ impl std::fmt::Display for PlaybackUrl {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApiPaginatedResponse<T> {
+    /// The entries of this page.
     items: Vec<T>,
+    /// Where this page starts in the collection.
     #[serde(default)]
     offset: i32,
+    /// How many entries the collection has in all.
     #[serde(default)]
     total_number_of_items: i32,
 }
@@ -239,6 +242,7 @@ impl From<CollectionFavoriteAlbumsResponse> for ApiPaginatedResponse<Album> {
     }
 }
 
+/// What every [`TidalAppClient`] request returns.
 pub type TidalResult<T> = Result<T, TidalError>;
 
 /// A playback-resolution failure. Only confirmed unavailable assets may be
@@ -354,7 +358,7 @@ const AUTHORIZE_URL: &str = "https://login.tidal.com/authorize";
 /// tidlers sends, shows email alone: an address, then a code mailed to it.
 ///
 /// Nothing else about the flow changes; the token exchange never sees it.
-const LOGIN_APP_MODE: &str = "web";
+pub(crate) const LOGIN_APP_MODE: &str = "web";
 
 /// Build the URL that starts the sign-in, from the PKCE parameters tidlers
 /// generated.
@@ -430,6 +434,7 @@ fn home_feed_mixes(modules: Vec<HomeItem>) -> Vec<Mix> {
     mixes.into_iter().map(Mix::from).filter(|mix| seen.insert(mix.id.clone())).collect()
 }
 
+/// The mixes among the items of a home feed list, skipping every other kind.
 fn list_mixes(items: impl IntoIterator<Item = HomeListItem>) -> impl Iterator<Item = HomeMixData> {
     items.into_iter().filter_map(|item| match item {
         HomeListItem::Mix(mix) => Some(mix.data),
@@ -501,17 +506,23 @@ impl TidalAppClient {
         self.auth_manager.state()
     }
 
+    /// Who is signed in, if anyone is.
+    pub fn profile(&self) -> Option<&UserProfile> {
+        match self.auth_manager.state() {
+            AuthState::Authenticated { profile } => Some(profile),
+            _ => None,
+        }
+    }
+
     /// Queue a finished listen on `reporter`, sent with the session's current
-    /// access token. Returns whether it was queued.
+    /// access token. Returns whether it was queued: `false` when nobody is
+    /// signed in.
     ///
-    /// Calls `try_lock` on the inner client so it can run from a sync (iced
-    /// update) context without risking a deadlock against an in-flight async
-    /// API request: if the lock is contended, or there is no signed-in
-    /// session, the listen isn't reported.
-    pub fn report_play(&self, reporter: &PlaybackReporter, session: PlaybackSession) -> bool {
-        let Ok(guard) = self.client.try_lock() else {
-            return false;
-        };
+    /// Waits for the session if a request is using it, so it is for a task
+    /// and never for the UI thread. Queuing does not send: tidlers' worker
+    /// does that in the background.
+    pub async fn report_play(&self, reporter: &PlaybackReporter, session: PlaybackSession) -> bool {
+        let guard = self.client.lock().await;
         let Some(client) = guard.as_ref().filter(|c| c.session.auth.access_token.is_some()) else {
             return false;
         };
@@ -1022,6 +1033,8 @@ impl TidalAppClient {
         }
     }
 
+    /// Get the playlists in the user's collection, as tidlers'
+    /// `list_playlists` returns them. The arguments are not used.
     pub async fn get_user_playlists(&self, _limit: Option<u32>, _offset: Option<u32>) -> TidalResult<Vec<Playlist>> {
         // Ensure token is valid before the operation
         self.ensure_valid_token().await?;
@@ -1194,7 +1207,7 @@ impl TidalAppClient {
     ///
     /// TIDAL videos are DRM-free HLS: the playbackinfo endpoint returns a
     /// base64 "EMU" manifest that wraps the HLS master URL, which tidlers
-    /// decodes into [`EmuVideoManifest`]. (Verified the inner HLS carries no
+    /// decodes into its `EmuVideoManifest`. (Verified the inner HLS carries no
     /// `EXT-X-KEY`/Widevine, so no CDM is needed.)
     pub async fn get_video_hls_url(&self, video_id: &str) -> TidalResult<String> {
         self.ensure_valid_token().await?;
@@ -2099,6 +2112,7 @@ impl TidalAppClient {
         }
     }
 
+    /// The items of a module's paged list, or none if it has no such list.
     fn paged_items(module: &PageModule) -> &[serde_json::Value] {
         module.paged_list.as_ref().and_then(|list| list.items.as_deref()).unwrap_or(&[])
     }
@@ -2159,6 +2173,7 @@ impl TidalAppClient {
         Some(PageLink { text, path })
     }
 
+    /// Read an album from a browse page's item. `None` without an id or a title.
     fn parse_explore_album(it: &serde_json::Value) -> Option<Album> {
         let id = Self::json_id(it.get("id"))?;
         Some(Album {
@@ -2194,6 +2209,8 @@ impl TidalAppClient {
         })
     }
 
+    /// Read a playlist from a browse page's item. `None` without a UUID or a
+    /// title.
     fn parse_explore_playlist(it: &serde_json::Value) -> Option<Playlist> {
         let uuid = it.get("uuid").and_then(|v| v.as_str())?.to_string();
         let image_id = it.get("squareImage").and_then(|v| v.as_str()).or_else(|| it.get("image").and_then(|v| v.as_str()));
@@ -2213,6 +2230,8 @@ impl TidalAppClient {
         })
     }
 
+    /// Read an artist from a browse page's item. `None` without an id or a
+    /// name.
     fn parse_explore_artist(it: &serde_json::Value) -> Option<Artist> {
         let id = Self::json_id(it.get("id"))?;
         Some(Artist {

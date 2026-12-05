@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 /// Long enough to swallow a burst of rapid skips into one request, short enough
 /// to disappear under the resolution itself (TIDAL takes ~180–400 ms to answer
 /// `playbackinfopostpaywall`).
-const PLAYBACK_RESOLVE_DEBOUNCE_MS: u64 = 150;
+pub(crate) const PLAYBACK_RESOLVE_DEBOUNCE_MS: u64 = 150;
 
 /// How long TIDAL's stream URLs last.
 ///
@@ -30,16 +30,16 @@ const PLAYBACK_RESOLVE_DEBOUNCE_MS: u64 = 150;
 /// the manifest is issued — measured to the second: a manifest minted at
 /// 10:44:55.666 died at 11:44:55.507, mid-track, as
 /// `GstDashDemux2: Couldn't download fragments`.
-const STREAM_LIFETIME: Duration = Duration::from_secs(60 * 60);
+pub(crate) const STREAM_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 /// How long before that hour is up a stream is re-minted rather than used.
 /// Covers the rest of a track playing out after the check.
-const STREAM_REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+pub(crate) const STREAM_REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 
 /// How long after re-minting a stream a second failure is taken at face value.
 /// A stream that dies twice this quickly is broken for some other reason, and
 /// the queue should move on rather than retry forever.
-const STREAM_REMINT_COOLDOWN: Duration = Duration::from_secs(15);
+pub(crate) const STREAM_REMINT_COOLDOWN: Duration = Duration::from_secs(15);
 
 /// Whether a stream this old should be re-minted before it is used.
 fn stream_expiring(age: Duration) -> bool {
@@ -386,7 +386,7 @@ impl AppModel {
         true
     }
 
-    /// Start an audio track through the GStreamer [`MediaPlayer`](crate::playback::MediaPlayer)(crate::playback::MediaPlayer).
+    /// Start an audio track through the GStreamer [`MediaPlayer`](crate::playback::MediaPlayer).
     ///
     /// Builds a GStreamer URI from the
     /// resolved [`PlaybackUrl`], starts the pipeline with the track's album
@@ -441,18 +441,21 @@ impl AppModel {
                 self.stream_minted_at = Some(Instant::now());
                 self.visualizer_state.set_active(true);
 
-                if resume_at.is_none() {
+                let report_task = if resume_at.is_none() {
                     // Record in local play history and open a TIDAL
-                    // play-attribution session (finalises the previous one).
+                    // play-attribution session, which finalises the previous
+                    // one and returns the task that reports it.
                     self.play_history.record(&track);
                     self.persist_play_history();
-                    self.open_play_session(&track);
-                }
+                    self.open_play_session(&track)
+                } else {
+                    Task::none()
+                };
 
                 // Stage the next track for gapless playback.
                 let preload_task = Task::done(cosmic::Action::App(Message::PreloadNextTrack));
                 let mpris_task = self.update_mpris_state();
-                let mut tasks = vec![preload_task, mpris_task];
+                let mut tasks = vec![report_task, preload_task, mpris_task];
                 if let Some(cover_url) = &track.cover_url
                     && !self.loaded_images.contains_key(cover_url)
                     && !self.pending_image_loads.contains(cover_url)
@@ -509,11 +512,11 @@ impl AppModel {
 
             self.play_history.record(&track);
             self.persist_play_history();
-            self.open_play_session(&track);
+            let report_task = self.open_play_session(&track);
 
             let preload_task = Task::done(cosmic::Action::App(Message::PreloadNextTrack));
             let mpris_task = self.update_mpris_state();
-            let mut tasks = vec![preload_task, mpris_task];
+            let mut tasks = vec![report_task, preload_task, mpris_task];
             if let Some(cover_url) = &track.cover_url
                 && !self.loaded_images.contains_key(cover_url)
                 && !self.pending_image_loads.contains(cover_url)
@@ -745,7 +748,7 @@ impl AppModel {
         // Finalise the in-progress TIDAL play-attribution session, if any,
         // before tearing down playback state.  Reports the listen if it
         // crossed the threshold.
-        self.finalize_and_report_play_session();
+        let report_task = self.finalize_and_report_play_session();
         // Invalidate pending resolutions even while Loading, when no pipeline
         // exists yet. A late success or failure must not undo the user's Stop.
         self.playback_resolve_version = self.playback_resolve_version.wrapping_add(1);
@@ -764,7 +767,7 @@ impl AppModel {
         self.pending_seek = None;
         self.seek_debounce_version = self.seek_debounce_version.wrapping_add(1);
         self.visualizer_state.set_active(false);
-        self.update_mpris_state()
+        Task::batch([report_task, self.update_mpris_state()])
     }
 
     /// Toggle the video pop-out: hand the current video to a separate child
@@ -1101,6 +1104,10 @@ impl AppModel {
         self.handle_adjust_volume(change)
     }
 
+    /// Change the volume by `delta` (a step is ±0.05), clamped to 0..=1. The
+    /// new level is set on whichever of the audio pipeline, the inline video
+    /// pipeline and the video window exists, saved to the settings, and shown
+    /// for a moment in the volume bar.
     pub fn handle_adjust_volume(&mut self, delta: f32) -> Task<cosmic::Action<Message>> {
         // Adjust volume by delta (typically ±0.05 per scroll step)
         let new_volume = (self.volume_level + delta).clamp(0.0, 1.0);
@@ -1226,9 +1233,11 @@ impl AppModel {
     /// Closes the previous session first (if any) so a quick track switch
     /// still finalizes the prior listen — a play that crossed the 30s /
     /// 50% threshold gets reported even if the user skips to the next one.
-    pub(crate) fn open_play_session(&mut self, track: &Track) {
+    /// Returns the task that reports that prior listen, to be run by the
+    /// caller.
+    pub(crate) fn open_play_session(&mut self, track: &Track) -> Task<cosmic::Action<Message>> {
         // Finalize whatever was playing before (skip/replace case).
-        self.finalize_and_report_play_session();
+        let report_task = self.finalize_and_report_play_session();
 
         // Map the user's configured quality preference to the TIDAL
         // string the event-producer expects.  TIDAL's modern hi-res tier
@@ -1272,17 +1281,24 @@ impl AppModel {
             0.0,
             track.duration as f64,
         ));
+        report_task
     }
 
-    /// Finalize the current in-progress session and dispatch to the
-    /// reporter if the listen exceeded the threshold (30s OR 50%).
+    /// Finalize the current in-progress session and, if the listen exceeded
+    /// the threshold (30s OR 50%), return the task that hands it to the
+    /// reporter.
     ///
-    /// Safe to call when no session is open (no-op).  Drops the session
+    /// The listen ends now, on the UI thread: its end time is taken here.
+    /// Handing it over needs the client, whose lock a request to TIDAL may
+    /// hold for as long as it takes, so that part is a task: a stop or a
+    /// change of track does not wait for it.
+    ///
+    /// Safe to call when no session is open (no task).  Drops the session
     /// either way, so callers should `open_play_session` before the next
     /// listen if they want it tracked.
-    pub(crate) fn finalize_and_report_play_session(&mut self) {
+    pub(crate) fn finalize_and_report_play_session(&mut self) -> Task<cosmic::Action<Message>> {
         let Some(in_progress) = self.current_play.take() else {
-            return;
+            return Task::none();
         };
         if !in_progress.meets_threshold() {
             tracing::debug!(
@@ -1291,17 +1307,20 @@ impl AppModel {
                 duration = in_progress.duration_s,
                 "play below threshold; skipping report",
             );
-            return;
+            return Task::none();
         }
         let track_id = in_progress.track_id.clone();
-        // `report_play` uses `try_lock` on the session; if it is contended
-        // we skip reporting this one play rather than block the UI thread.
-        let queued = self.tidal_client.blocking_lock().report_play(&self.play_reporter, in_progress.finalize());
-        if queued {
-            tracing::info!(track = %track_id, "play reported");
-        } else {
-            tracing::debug!(track = %track_id, "no session available; skipping report");
-        }
+        let session = in_progress.finalize();
+        let client = self.tidal_client.clone();
+        let reporter = self.play_reporter.clone();
+        Task::future(async move {
+            if client.lock().await.report_play(&reporter, session).await {
+                tracing::info!(track = %track_id, "play reported");
+            } else {
+                tracing::debug!(track = %track_id, "no session available; skipping report");
+            }
+        })
+        .discard()
     }
 }
 
@@ -1461,5 +1480,63 @@ mod resolution_tests {
             assert!(app.audio_resume_target.is_none());
             assert!(app.error_message.is_some());
         }
+    }
+}
+
+#[cfg(test)]
+mod play_report_tests {
+    use super::{AppModel, Track};
+    use cosmic::Application;
+
+    /// A model with a listen of a 200 s track open, `heard` seconds into it.
+    fn listening(heard: f64) -> AppModel {
+        let (mut app, startup) = AppModel::init(cosmic::Core::default(), ());
+        drop(startup);
+        drop(app.open_play_session(&Track { id: "1".into(), duration: 200, ..Track::default() }));
+        if let Some(play) = app.current_play.as_mut() {
+            play.observe_position(heard);
+        }
+        app
+    }
+
+    #[tokio::test]
+    async fn only_a_listen_that_counts_is_handed_to_the_reporter() {
+        let mut skipped = listening(10.0);
+        assert_eq!(skipped.finalize_and_report_play_session().units(), 0, "ten seconds is a skip");
+        assert!(skipped.current_play.is_none());
+
+        let mut heard = listening(45.0);
+        assert!(heard.finalize_and_report_play_session().units() > 0);
+        assert!(heard.current_play.is_none(), "the listen is over either way");
+        assert_eq!(heard.finalize_and_report_play_session().units(), 0, "and is reported once");
+    }
+
+    /// A task holds the client's lock for as long as its request to TIDAL
+    /// takes. Ending a listen must not wait for it: the report is a task.
+    #[tokio::test]
+    async fn stopping_and_changing_track_do_not_wait_for_a_request_in_flight() {
+        let mut app = listening(45.0);
+        let client = app.tidal_client.clone();
+        let _request_in_flight = client.lock().await;
+
+        assert!(app.open_play_session(&Track { id: "2".into(), duration: 200, ..Track::default() }).units() > 0);
+        assert_eq!(app.current_play.as_ref().map(|play| play.track_id.as_str()), Some("2"), "the next listen is open");
+
+        if let Some(play) = app.current_play.as_mut() {
+            play.observe_position(120.0);
+        }
+        assert!(app.handle_stop_playback().units() > 0);
+        assert!(app.current_play.is_none());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_queued_when_nobody_is_signed_in() {
+        let app = listening(45.0);
+        let session = app.current_play.clone().map(|play| play.finalize());
+        let queued = match session {
+            Some(session) => app.tidal_client.lock().await.report_play(&app.play_reporter, session).await,
+            None => true,
+        };
+        assert!(!queued);
     }
 }
