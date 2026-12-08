@@ -210,3 +210,13 @@ credits-field-bpm = BPM
 tooltip-show-lyrics = แสดงเนื้อเพลง
 tooltip-show-credits = แสดงเครดิต
 tooltip-back = ย้อนกลับ (คลิกขวาเพื่อไปหน้าหลัก)
+
+# Listening stats (counted from the plays kept on this machine)
+stats = สถิติ
+stats-since = เล่นที่นี่ตั้งแต่ {$date}
+stats-hours = ชั่วโมงที่ฟัง
+stats-clock = คุณฟังเมื่อไร
+stats-most-played = เล่นบ่อยที่สุด
+stats-top-artists = ศิลปินที่สำรวจมากที่สุด
+stats-dives = การดำดิ่งที่ลึกที่สุด
+stats-forgotten = เพลงโปรดที่ถูกลืม

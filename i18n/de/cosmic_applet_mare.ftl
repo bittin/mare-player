@@ -219,3 +219,13 @@ credits-field-bpm = BPM
 tooltip-show-lyrics = Liedtext anzeigen
 tooltip-show-credits = Mitwirkende anzeigen
 tooltip-back = Zurück (Rechtsklick für Startseite)
+
+# Listening stats (counted from the plays kept on this machine)
+stats = Statistik
+stats-since = Hier gespielt seit {$date}
+stats-hours = Stunden gehört
+stats-clock = Wann Sie hören
+stats-most-played = Am häufigsten gespielt
+stats-top-artists = Am meisten erkundete Künstler
+stats-dives = Tiefste Tauchgänge
+stats-forgotten = Vergessene Favoriten

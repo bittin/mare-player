@@ -198,10 +198,10 @@
 //!    wanted, and [`AppModel::start_gst_audio`] starts a
 //!    [`MediaPlayer`]. What TIDAL said it served becomes the badge by the
 //!    visualizer ([`AppModel::now_playing_quality`]).
-//! 5. With the track playing: it is put at the head of the play history and
-//!    saved, a listen is opened for reporting, MPRIS is told, the cover is
-//!    asked for if it is not loaded, and a check starts for whether the track
-//!    has lyrics.
+//! 5. With the track playing: it is put at the head of the play history,
+//!    the play is written to the database, a listen is opened for
+//!    reporting, MPRIS is told, the cover is asked for if it is not loaded,
+//!    and a check starts for whether the track has lyrics.
 //! 6. [`AppModel::handle_preload_next_track`] resolves the track after it,
 //!    for the transition to be gapless.
 //!
@@ -483,10 +483,11 @@
 //!   A handle that is drawn is touched, so what is on screen is never the
 //!   one evicted.
 //!
-//! A playlist has no cover of its own: its picture is a 2×2 grid of its
-//! first tracks' covers, made once and kept in the database
+//! A playlist the user made has no cover of its own: its picture is a 2×2
+//! grid of its first tracks' covers, made once and kept in the database
 //! ([`AppModel::handle_generate_playlist_thumbnails`],
-//! [`make_grid_thumbnail`](crate::image_cache::make_grid_thumbnail)).
+//! [`make_grid_thumbnail`](crate::image_cache::make_grid_thumbnail)). A
+//! favourite playlist is someone else's and keeps the cover it came with.
 //!
 //! # Lyrics
 //!
@@ -520,7 +521,8 @@
 //! - [`AppModel::open_play_session`] closes the listen before it, then opens
 //!   one for the new track: what tier was asked for, and the source, which
 //!   is the album, playlist or mix the queue came from, or the track itself
-//!   when it came from nowhere TIDAL knows (the favourites, the history).
+//!   when it came from nowhere TIDAL knows (the favourites, the history,
+//!   the stats).
 //! - [`AppModel::finalize_and_report_play_session`] ends the listen there
 //!   and then, decides whether it counts
 //!   ([`InProgressPlay::meets_threshold`](crate::tidal::play_reporter::InProgressPlay::meets_threshold)),
@@ -531,11 +533,27 @@
 //! - Why the source matters, and what TIDAL does with it, is in
 //!   [`tidal`](crate::guide::tidal#what-is-reported-back).
 //!
-//! The play history is separate and local
-//! ([`PlayHistory::record`](crate::tidal::play_history::PlayHistory::record),
-//! [`AppModel::persist_play_history`]): every track or video that starts
-//! goes in, at once, however briefly it plays. A music video goes into the
-//! history but opens no listen: only tracks are reported.
+//! The plays are separate and local ([`AppModel::log_play_start`]): every
+//! track or video that starts is one, at once, however briefly it plays.
+//! A music video is a play but opens no listen: only tracks are reported.
+//!
+//! A play is written at two moments. Its start is written with what is
+//! known then: the time and the time zone, the source of the queue if that
+//! is a container (the same source the listen is reported with, kept under
+//! names of the database's own,
+//! [`PlaybackSourceKind::log_name`](crate::tidal::models::PlaybackSourceKind::log_name)),
+//! the quality TIDAL served, and whether the listener chose this very
+//! track or the queue brought it ([`AppModel::picked_track_id`]). The end
+//! of a listen, counted or not, writes how long it lasted to that play
+//! ([`AppModel::finish_logged_play`]). A play with no listen to end it
+//! keeps no length: a video, or a track that was playing when the player
+//! quit.
+//!
+//! The history the view shows is those plays' tracks, each once, the
+//! latest first. The model keeps that list in step as tracks start
+//! ([`PlayHistory::record`](crate::tidal::play_history::PlayHistory::record)),
+//! and reads it from the database when that opens
+//! ([`Db::get_history`](crate::cache::Db::get_history)).
 //!
 //! # A media key
 //!

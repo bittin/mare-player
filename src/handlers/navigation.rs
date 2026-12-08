@@ -51,6 +51,45 @@ impl AppModel {
         self.set_track_list(tracks);
     }
 
+    /// Ask the database to count the stats again, and meanwhile bring the
+    /// forgotten favourites up to date, which need no asking.
+    ///
+    /// Called when the stats view is opened or come back to, and when the
+    /// database opens while it is on show. Not on every track played: the
+    /// lists are played from, and a row should not leave one under the
+    /// pointer. With no database open there is nothing to count: the view
+    /// is given empty stats, not left waiting.
+    pub(crate) fn load_stats(&mut self) -> Task<cosmic::Action<Message>> {
+        let Some(db) = self.cache_db.clone() else {
+            self.listening_stats.get_or_insert_default();
+            self.refresh_forgotten_favorites();
+            return Task::none();
+        };
+        self.refresh_forgotten_favorites();
+        let limits = crate::handlers::misc::stats_limits();
+        Task::perform(async move { db.play_stats(limits).await }, |rows| cosmic::Action::App(Message::StatsLoaded(rows)))
+    }
+
+    /// The database has counted the stats: they are what the view shows,
+    /// with the forgotten favourites as they are now.
+    pub(crate) fn handle_stats_loaded(&mut self, rows: crate::cache::plays::PlayStats) {
+        self.listening_stats = Some(crate::handlers::misc::stats_from_rows(rows));
+        self.refresh_forgotten_favorites();
+    }
+
+    /// Work out the forgotten favourites again, from the history and the
+    /// favourite tracks as they are now, both of which the model holds.
+    /// Nothing to do before the first stats have arrived.
+    pub(crate) fn refresh_forgotten_favorites(&mut self) {
+        if let Some(stats) = self.listening_stats.as_mut() {
+            stats.forgotten = crate::tidal::play_stats::forgotten_favorites(
+                self.play_history.entries(),
+                &self.user_favorite_tracks,
+                chrono::Utc::now().timestamp_millis(),
+            );
+        }
+    }
+
     /// Rebuild the virtual track list for the favorite tracks view, in the
     /// chosen order, applying the current filter if active.
     pub(crate) fn rebuild_favorites_track_list(&mut self) {
@@ -285,6 +324,14 @@ impl AppModel {
             self.rebuild_mixes_content();
             Task::none()
         }
+    }
+
+    /// Handle show listening stats view. Nothing is asked of TIDAL: the
+    /// plays are on this machine and the favourites are loaded at sign-in.
+    pub fn handle_show_stats(&mut self) -> Task<cosmic::Action<Message>> {
+        self.clear_nav();
+        self.view_state = ViewState::Stats;
+        self.load_stats()
     }
 
     /// Handle show play history view
@@ -655,6 +702,8 @@ impl AppModel {
             // Regenerate any missing grid thumbnails (e.g. after visiting a
             // playlist detail where tracks were freshly cached).
             ViewState::Playlists => Task::done(cosmic::Action::App(Message::GeneratePlaylistThumbnails)),
+            // What was played while away is counted on the way back.
+            ViewState::Stats => self.load_stats(),
             _ => Task::none(),
         };
         self.view_state = target;
@@ -725,7 +774,8 @@ impl AppModel {
 
 #[cfg(test)]
 mod tests {
-    use crate::state::{AppModel, ViewState};
+    use crate::messages::Message;
+    use crate::state::{AppModel, NavEntry, ViewState};
     use crate::tidal::models::{Album, Track};
     use cosmic::Application;
 
@@ -764,6 +814,64 @@ mod tests {
         let (app, startup) = AppModel::init(cosmic::Core::default(), ());
         drop(startup);
         assert!(app.list_reports_scroll());
+    }
+
+    /// The database counts the stats when their view is opened, when it
+    /// opens while the view is on show, and on the way back to the view.
+    /// The forgotten favourites need no database, and follow the favourites.
+    #[tokio::test]
+    async fn the_stats_are_asked_for_on_opening_on_arrival_and_on_the_way_back() {
+        use crate::cache::plays::{PlayStart, PlayStats};
+        use crate::handlers::misc::{stats_limits, track_row};
+        let (mut app, startup) = AppModel::init(cosmic::Core::default(), ());
+        drop(startup);
+        let track = |id: &str| Track { id: id.into(), artist_id: Some("can".into()), duration: 200, ..Default::default() };
+        app.play_history.clear();
+        app.user_favorite_tracks.clear();
+
+        // Elsewhere, nothing is counted.
+        app.view_state = ViewState::Main;
+        drop(app.handle_favorite_tracks_loaded(Ok(vec![track("never-played")])));
+        assert!(app.listening_stats.is_none());
+
+        // With no database there is nothing to ask: the view is told so,
+        // and has the forgotten favourites all the same.
+        app.cache_db = None;
+        app.nav_stack.push(NavEntry { view: ViewState::Albums, list_offset: 0.0 });
+        assert_eq!(app.handle_show_stats().units(), 0);
+        assert_eq!(app.view_state, ViewState::Stats);
+        assert!(app.nav_stack.is_empty(), "a root view");
+        let waiting = app.listening_stats.as_ref().map(|stats| (stats.is_empty(), stats.forgotten.len()));
+        assert_eq!(waiting, Some((true, 1)));
+
+        // With one, it is asked, each time the view is opened.
+        let Ok(db) = crate::cache::Db::open(std::path::Path::new(":memory:")).await else {
+            panic!("no database");
+        };
+        app.cache_db = Some(db.clone());
+        assert!(app.handle_show_stats().units() > 0);
+        db.put_play_start(&track_row(&track("a")), &PlayStart { started_at_ms: 86_400_000, ..PlayStart::default() }).await;
+        app.handle_stats_loaded(db.play_stats(stats_limits()).await);
+        let shown = app.listening_stats.as_ref().map(|stats| (stats.tracks, stats.since, stats.forgotten.len()));
+        assert_eq!(shown, Some((1, "1970-01-02".parse().ok(), 1)));
+
+        // The favourites arriving while it is on show change the forgotten
+        // ones, and nothing else.
+        drop(app.handle_favorite_tracks_loaded(Ok(Vec::new())));
+        let shown = app.listening_stats.as_ref().map(|stats| (stats.tracks, stats.forgotten.len()));
+        assert_eq!(shown, Some((1, 0)));
+
+        // The database opening while it is on show, and coming back to it
+        // from an artist's page say, ask again.
+        assert!(app.update(Message::PlayHistoryLoaded(Vec::new())).units() > 0);
+        app.push_nav();
+        app.view_state = ViewState::ArtistDetail;
+        assert!(app.handle_navigate_back().units() > 0);
+        assert_eq!(app.view_state, ViewState::Stats);
+
+        // An answer that says nothing was played is an answer.
+        app.handle_stats_loaded(PlayStats::default());
+        assert!(app.listening_stats.as_ref().is_some_and(|stats| stats.is_empty()));
     }
 
     #[tokio::test]

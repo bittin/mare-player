@@ -46,6 +46,8 @@ pub enum Message {
     Noop,
     /// Persisted play history finished loading from the cache database.
     PlayHistoryLoaded(Vec<crate::tidal::play_history::HistoryEntry>),
+    /// The database has counted the stats the stats view asked for.
+    StatsLoaded(crate::cache::plays::PlayStats),
     /// Configuration was updated
     UpdateConfig(Config),
 
@@ -81,6 +83,8 @@ pub enum Message {
     ShowSettings,
     /// Show the play history view
     ShowHistory,
+    /// Show the listening stats view
+    ShowStats,
     /// Toggle the history search/filter bar visibility
     ToggleHistoryFilter,
     /// History filter query text changed (local client-side filter)
@@ -251,6 +255,11 @@ pub enum Message {
     ToggleFavorite(Track),
     /// Result of toggling favorite (track, is_now_favorite)
     FavoriteToggled(Result<(Track, bool), String>),
+    /// Make someone else's playlist a favourite, or stop it being one
+    /// (uuid, title)
+    ToggleFavoritePlaylist(String, String),
+    /// Result of toggling a playlist favourite (uuid, title, is_now_favorite)
+    FavoritePlaylistToggled(Result<(String, String, bool), String>),
     /// Toggle favorite status for an album
     ToggleFavoriteAlbum(Album),
     /// Result of toggling album favorite (album, is_now_favorite)

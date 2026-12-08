@@ -210,3 +210,13 @@ credits-field-bpm = BPM
 tooltip-show-lyrics = Tampilkan lirik
 tooltip-show-credits = Tampilkan kredit
 tooltip-back = Kembali (klik kanan untuk beranda)
+
+# Listening stats (counted from the plays kept on this machine)
+stats = Statistik
+stats-since = Diputar di sini sejak {$date}
+stats-hours = Jam mendengarkan
+stats-clock = Kapan Anda mendengarkan
+stats-most-played = Paling sering diputar
+stats-top-artists = Artis paling banyak dijelajahi
+stats-dives = Selaman terdalam
+stats-forgotten = Favorit yang terlupakan

@@ -77,8 +77,10 @@ impl AppModel {
         // Tear down any in-flight video before (re)starting playback.
         self.stop_video();
         // Tear down any in-flight GStreamer audio pipeline (dropping it sets
-        // the pipeline to Null). The next track builds a fresh one.
+        // the pipeline to Null). The next track builds a fresh one. What was
+        // staged to follow goes with the pipeline.
         self.media_player = None;
+        self.next_stream_quality = None;
 
         self.playback_position = 0.0;
         self.video_resume_target = None;
@@ -214,6 +216,8 @@ impl AppModel {
             source.as_ref().map(|s| (&s.kind, &s.id))
         );
         self.playback_source = source;
+        // This very track was chosen; what follows it comes from the queue.
+        self.picked_track_id = tracks.get(start_index).map(|track| track.id.clone());
         self.playback_queue = tracks.to_vec();
         self.playback_queue_index = start_index;
         self.shuffle_enabled = false;
@@ -238,6 +242,8 @@ impl AppModel {
             source.as_ref().map(|s| (&s.kind, &s.id))
         );
         self.playback_source = source;
+        // A shuffle picks no track: chance does.
+        self.picked_track_id = None;
         use rand::seq::SliceRandom;
         let mut rng = rand::rng();
         let mut shuffled = tracks.to_vec();
@@ -412,8 +418,10 @@ impl AppModel {
         // the API didn't provide one.
         let replay_gain_db = playback_url.replay_gain_db().unwrap_or(0.0);
 
-        // Badge what TIDAL actually served, not what we asked for.
+        // Badge what TIDAL actually served, not what we asked for. Whatever
+        // was staged to follow the stream before this one went with it.
         self.now_playing_quality = playback_url.stream_quality();
+        self.next_stream_quality = None;
 
         // `as_url()` returns a ready-to-use GStreamer URI: an http(s) URL for
         // direct qualities, or an inline `data:application/dash+xml` URI for
@@ -445,8 +453,7 @@ impl AppModel {
                     // Record in local play history and open a TIDAL
                     // play-attribution session, which finalises the previous
                     // one and returns the task that reports it.
-                    self.play_history.record(&track);
-                    self.persist_play_history();
+                    self.log_play_start(&track);
                     self.open_play_session(&track)
                 } else {
                     Task::none()
@@ -507,11 +514,13 @@ impl AppModel {
                 cover_url: track.cover_url.clone(),
                 playlist_name: self.now_playing.as_ref().and_then(|np| np.playlist_name.clone()),
             });
+            // The badge follows the stream: what was served for the track
+            // that was staged, which is the one now playing.
+            self.now_playing_quality = self.next_stream_quality.take();
             self.playback_position = 0.0;
             self.playback_state = PlaybackState::Playing;
 
-            self.play_history.record(&track);
-            self.persist_play_history();
+            self.log_play_start(&track);
             let report_task = self.open_play_session(&track);
 
             let preload_task = Task::done(cosmic::Action::App(Message::PreloadNextTrack));
@@ -567,8 +576,7 @@ impl AppModel {
                             duration: track.duration as f64,
                             playlist_name: self.playback_source.as_ref().map(|s| s.display_name.clone()),
                         });
-                        self.play_history.record(&track);
-                        self.persist_play_history();
+                        self.log_play_start(&track);
                         tracing::info!("Video handed to pop-out window: {}", track);
                         return Task::batch([self.update_mpris_state(), self.refresh_now_playing_lyrics(&track)]);
                     }
@@ -598,8 +606,7 @@ impl AppModel {
                             playlist_name: self.playback_source.as_ref().map(|s| s.display_name.clone()),
                         });
                         self.playback_position = 0.0;
-                        self.play_history.record(&track);
-                        self.persist_play_history();
+                        self.log_play_start(&track);
                         tracing::info!("Video playback started: {}", track);
                         return Task::batch([self.update_mpris_state(), self.refresh_now_playing_lyrics(&track)]);
                     }
@@ -758,6 +765,7 @@ impl AppModel {
         self.playback_state = PlaybackState::Stopped;
         self.now_playing = None;
         self.now_playing_quality = None;
+        self.next_stream_quality = None;
         self.playback_position = 0.0;
         self.audio_resume_target = None;
         self.video_resume_target = None;
@@ -1216,6 +1224,7 @@ impl AppModel {
                     // Ready-to-use GStreamer URI (http(s) or inline data: DASH).
                     let uri = playback_url.as_url();
                     mp.set_next(uri, rg);
+                    self.next_stream_quality = playback_url.stream_quality();
                     tracing::info!("Gapless: staged next track: {}", track);
                 }
             }
@@ -1273,20 +1282,25 @@ impl AppModel {
             None => (Some("TRACK".to_string()), Some(track.id.clone())),
         };
 
-        self.current_play = Some(crate::tidal::play_reporter::InProgressPlay::open(
+        let mut play = crate::tidal::play_reporter::InProgressPlay::open(
             track.id.clone(),
             quality.to_string(),
             source_type,
             source_id,
             0.0,
             track.duration as f64,
-        ));
+        );
+        // The track was put at the head of the history as it started, just
+        // before this: that play is the one this listen will time.
+        play.logged_at_ms =
+            self.play_history.entries().first().filter(|logged| logged.track.id == track.id).map(|logged| logged.played_at_ms);
+        self.current_play = Some(play);
         report_task
     }
 
-    /// Finalize the current in-progress session and, if the listen exceeded
-    /// the threshold (30s OR 50%), return the task that hands it to the
-    /// reporter.
+    /// Finalize the current in-progress session: write its length to its
+    /// play in the database and, if the listen exceeded the threshold (30s
+    /// OR 50%), return the task that hands it to the reporter.
     ///
     /// The listen ends now, on the UI thread: its end time is taken here.
     /// Handing it over needs the client, whose lock a request to TIDAL may
@@ -1300,10 +1314,15 @@ impl AppModel {
         let Some(in_progress) = self.current_play.take() else {
             return Task::none();
         };
+        // The play is told how long every listen lasted, a skip's too.
+        if let Some(started_at_ms) = in_progress.logged_at_ms {
+            let listened_ms = (in_progress.listened_s() * 1000.0).round() as i64;
+            self.finish_logged_play(&in_progress.track_id, started_at_ms, listened_ms);
+        }
         if !in_progress.meets_threshold() {
             tracing::debug!(
                 track = %in_progress.track_id,
-                listened = in_progress.last_position_s - in_progress.start_position_s,
+                listened = in_progress.listened_s(),
                 duration = in_progress.duration_s,
                 "play below threshold; skipping report",
             );
@@ -1484,8 +1503,53 @@ mod resolution_tests {
 }
 
 #[cfg(test)]
+mod gapless_tests {
+    use super::{AppModel, PlaybackState, Track};
+    use crate::tidal::models::StreamQuality;
+    use cosmic::Application;
+
+    fn served(quality: &str) -> Option<StreamQuality> {
+        Some(StreamQuality { quality: quality.into(), sample_rate: None, bit_depth: None })
+    }
+
+    /// The badge is of the stream that plays. A gapless transition changes
+    /// the stream without a new request, so what was served for the staged
+    /// track is kept with it, and shown when it starts.
+    #[tokio::test]
+    async fn the_quality_badge_follows_a_gapless_transition() {
+        let (mut app, startup) = AppModel::init(cosmic::Core::default(), ());
+        drop(startup);
+        app.playback_queue = ["A", "B", "C"].into_iter().map(|id| Track { id: id.into(), ..Track::default() }).collect();
+        app.playback_queue_index = 0;
+        app.playback_state = PlaybackState::Playing;
+        app.now_playing_quality = served("HI_RES_LOSSLESS");
+        app.next_stream_quality = served("LOSSLESS");
+
+        drop(app.handle_gapless_advance());
+        assert_eq!(app.playback_queue_index, 1);
+        assert_eq!(app.now_playing_quality, served("LOSSLESS"));
+        assert_eq!(app.next_stream_quality, None, "used once");
+
+        // A transition into a track of which nothing is known does not keep
+        // the badge of the one before.
+        drop(app.handle_gapless_advance());
+        assert_eq!(app.playback_queue_index, 2);
+        assert_eq!(app.now_playing_quality, None);
+
+        // What was staged goes with the pipeline it was staged in.
+        app.next_stream_quality = served("LOW");
+        drop(app.play_track_at_index(0));
+        assert_eq!(app.next_stream_quality, None);
+        app.next_stream_quality = served("LOW");
+        drop(app.handle_stop_playback());
+        assert_eq!(app.next_stream_quality, None);
+    }
+}
+
+#[cfg(test)]
 mod play_report_tests {
     use super::{AppModel, Track};
+    use crate::tidal::models::PlaybackSource;
     use cosmic::Application;
 
     /// A model with a listen of a 200 s track open, `heard` seconds into it.
@@ -1527,6 +1591,173 @@ mod play_report_tests {
         }
         assert!(app.handle_stop_playback().units() > 0);
         assert!(app.current_play.is_none());
+    }
+
+    /// A model writing its plays to a database in memory.
+    async fn logging() -> (AppModel, crate::cache::Db) {
+        let (mut app, startup) = AppModel::init(cosmic::Core::default(), ());
+        drop(startup);
+        let Ok(db) = crate::cache::Db::open(std::path::Path::new(":memory:")).await else {
+            panic!("no database");
+        };
+        app.play_history.clear();
+        app.cache_db = Some(db.clone());
+        (app, db)
+    }
+
+    fn track(id: &str) -> Track {
+        Track { id: id.into(), title: format!("Track {id}"), duration: 200, ..Track::default() }
+    }
+
+    /// Start a track at `started_at_ms`, eight hours west of UTC, as the
+    /// playback handlers do: the play, then a listen.
+    fn start(app: &mut AppModel, track: &Track, started_at_ms: i64) {
+        app.log_play_start_at(track, started_at_ms, -28_800);
+        if !track.is_video {
+            drop(app.open_play_session(track));
+        }
+    }
+
+    fn hear(app: &mut AppModel, seconds: f64) {
+        if let Some(play) = app.current_play.as_mut() {
+            play.observe_position(seconds);
+        }
+    }
+
+    fn served(quality: &str) -> Option<crate::tidal::models::StreamQuality> {
+        Some(crate::tidal::models::StreamQuality { quality: quality.into(), sample_rate: None, bit_depth: None })
+    }
+
+    /// The plays in the database, once `want` of them are there, and those
+    /// of them that `ended` have their length: the writes are tasks, which
+    /// run when the test lets them.
+    async fn saved(db: &crate::cache::Db, want: usize, ended: usize) -> Vec<String> {
+        let mut rows = Vec::new();
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+            rows = db.play_rows().await;
+            let timed = rows.iter().filter(|row| row.split(' ').nth(2).is_some_and(|length| length != "-")).count();
+            if rows.len() == want && timed == ended {
+                break;
+            }
+        }
+        rows
+    }
+
+    #[tokio::test]
+    async fn every_start_is_a_play_in_the_database_with_what_is_known_of_it_and_how_long_it_lasted() {
+        let (mut app, db) = logging().await;
+
+        // An album's track is picked: the queue is the album from there on.
+        let album: std::sync::Arc<[Track]> = [track("1"), track("2")].into();
+        drop(app.handle_play_track_list(album, 0, Some(PlaybackSource::album("77", "Tago Mago"))));
+        app.now_playing_quality = served("HI_RES_LOSSLESS");
+        start(&mut app, &track("1"), 1_000);
+        hear(&mut app, 10.0);
+        // The queue brings the next one, served in another quality.
+        app.now_playing_quality = served("LOSSLESS");
+        start(&mut app, &track("2"), 2_000);
+        hear(&mut app, 45.5);
+        // The same track again, as on repeat: another play, with its own length.
+        start(&mut app, &track("2"), 3_000);
+        hear(&mut app, 200.0);
+        // Then a shuffle of the favourites, which are no container and in
+        // which nothing is picked; and a video, which has no listen to time
+        // it, and no quality of its own.
+        drop(app.handle_shuffle_play([track("3")].into(), Some(PlaybackSource::ad_hoc("Favorites"))));
+        start(&mut app, &track("3"), 4_000);
+        hear(&mut app, 61.0);
+        drop(app.handle_stop_playback());
+        app.now_playing_quality = served("LOSSLESS");
+        start(&mut app, &Track { is_video: true, ..track("video") }, 5_000);
+
+        assert_eq!(
+            saved(&db, 5, 4).await,
+            [
+                "1000 1 10000 -28800 album 77 Tago Mago HI_RES_LOSSLESS 1",
+                "2000 2 45500 -28800 album 77 Tago Mago LOSSLESS 0",
+                "3000 2 200000 -28800 album 77 Tago Mago LOSSLESS 0",
+                "4000 3 61000 -28800 - - - LOSSLESS 0",
+                "5000 video - -28800 - - - - 0",
+            ]
+        );
+
+        // The history in memory is what the database would give at the next
+        // start: each track once, the latest first.
+        let in_memory: Vec<(String, i64)> =
+            app.play_history.entries().iter().map(|entry| (entry.track.id.clone(), entry.played_at_ms)).collect();
+        let loaded: Vec<(String, i64)> = crate::handlers::misc::load_play_history(&db)
+            .await
+            .into_iter()
+            .map(|entry| (entry.track.id, entry.played_at_ms))
+            .collect();
+        assert_eq!(
+            in_memory,
+            [("video".to_string(), 5_000), ("3".to_string(), 4_000), ("2".to_string(), 3_000), ("1".to_string(), 1_000)]
+        );
+        assert_eq!(loaded, in_memory);
+
+        app.handle_clear_history();
+        assert!(app.play_history.is_empty());
+        assert!(saved(&db, 0, 0).await.is_empty());
+        assert!(db.get_history().await.is_empty());
+    }
+
+    /// A picked track that never starts, because the user moved on before
+    /// it did, does not make the next play a picked one.
+    #[tokio::test]
+    async fn only_the_very_track_that_was_chosen_is_a_picked_play() {
+        let (mut app, db) = logging().await;
+        let queue: std::sync::Arc<[Track]> = [track("1"), track("2")].into();
+        drop(app.handle_play_track_list(queue.clone(), 0, None));
+        start(&mut app, &track("2"), 1_000);
+        start(&mut app, &track("1"), 2_000);
+        drop(app.handle_play_track_list(queue, 1, None));
+        start(&mut app, &track("2"), 3_000);
+        let picked: Vec<String> =
+            saved(&db, 3, 2).await.iter().map(|row| row.rsplit(' ').next().unwrap_or_default().to_string()).collect();
+        assert_eq!(picked, ["0", "0", "1"]);
+    }
+
+    /// The stats leave out skips by a rule said twice: in SQL, for the
+    /// database to count by, and in Rust, for the reports to TIDAL. They
+    /// must say the same of every listen.
+    #[tokio::test]
+    async fn the_database_and_the_reports_agree_on_what_a_skip_is() {
+        use crate::cache::plays::{PlayStart, StatsLimits};
+        use crate::handlers::misc::track_row;
+        use crate::tidal::play_reporter::listen_counts;
+        let (_app, db) = logging().await;
+
+        let mut want = Vec::new();
+        let mut case = 0;
+        for duration_s in [0u32, 1, 40, 59, 60, 61, 200, 4_000] {
+            let half_ms = i64::from(duration_s) * 500;
+            for listened_ms in [0, 1, half_ms - 1, half_ms, half_ms + 1, 29_999, 30_000, 30_001, 3_000_000] {
+                if listened_ms < 0 {
+                    continue;
+                }
+                case += 1;
+                let one = Track { duration: duration_s, ..track(&format!("{duration_s}s-{listened_ms}ms")) };
+                // Twice, to be among the most played if it counts.
+                for started_at_ms in [case, case + 1_000_000] {
+                    db.put_play_start(&track_row(&one), &PlayStart { started_at_ms, ..PlayStart::default() }).await;
+                    db.put_play_length(&one.id, started_at_ms, listened_ms).await;
+                }
+                if listen_counts(listened_ms as f64 / 1000.0, f64::from(duration_s)) {
+                    want.push(one.id);
+                }
+            }
+        }
+        let limits = StatsLimits { most_played: 1_000, ..crate::handlers::misc::stats_limits() };
+        let mut counted: Vec<String> = db.play_stats(limits).await.most_played.into_iter().map(|track| track.id).collect();
+        counted.sort();
+        // Some lengths are two of the cases at once (half of a minute is
+        // thirty seconds).
+        want.sort();
+        want.dedup();
+        assert!(want.len() > 20 && want.len() < case as usize, "some of each");
+        assert_eq!(counted, want);
     }
 
     #[tokio::test]

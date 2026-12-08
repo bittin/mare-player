@@ -708,6 +708,24 @@ impl PlaybackSourceKind {
             Self::Track => "TRACK",
         }
     }
+
+    /// The name this kind is kept under with a play in the database, or
+    /// `None` for [`Track`](Self::Track), which is no container and is not
+    /// kept.
+    ///
+    /// These are the database's own names, not TIDAL's
+    /// ([`as_tidal_str`](Self::as_tidal_str)): what is on disk must still
+    /// read after TIDAL's wording, or what is known of it, changes.
+    pub fn log_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Album => Some("album"),
+            Self::Playlist => Some("playlist"),
+            Self::Mix => Some("mix"),
+            Self::Artist => Some("artist"),
+            Self::TrackRadio => Some("track_radio"),
+            Self::Track => None,
+        }
+    }
 }
 
 /// Resolved source for a playback session: the kind of container, its

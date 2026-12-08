@@ -8,9 +8,9 @@
 //!   paints instantly from cache and then upserts when the network responds
 //!   (stale-while-revalidate);
 //! * **image cache** — artwork blobs (replacing the on-disk image partition);
-//! * **play history** — one row per played track (dedup + move-to-front by
-//!   track id, ordered by play time); the only *non-disposable* table, since
-//!   TIDAL exposes no "recently played" endpoint to rebuild it from.
+//! * **the plays** — what was played in this player: a row per track and a
+//!   row per play, from which the history and the stats are read
+//!   ([`plays`]).
 //!
 //! Songs and videos are deliberately **not** stored here: GStreamer streams
 //! them straight from TIDAL, and nothing is written to disk for playback.
@@ -31,16 +31,22 @@
 //!
 //! ## Disposability
 //!
-//! Everything here is a cache: it can always be rebuilt from TIDAL. So instead
-//! of migrations we stamp `PRAGMA user_version` and **drop + recreate** the
-//! tables whenever [`SCHEMA_VERSION`] changes. That also de-risks running a
-//! beta database engine — a corrupt or incompatible file just triggers a cold
-//! refetch, never data loss.
+//! There are no migrations. The schema is the list of statements in
+//! [`SCHEMA`], and a database is stamped (`PRAGMA user_version`) with a
+//! number made from them ([`schema_version`]). One stamped with another
+//! number was made by other statements: every table in it is dropped and
+//! the schema is made anew. So a change to [`SCHEMA`] needs nothing else
+//! written, and cannot be forgotten: the next start begins afresh.
 //!
-//! The lone exception is `play_history`: it has no server-side source, so it is
-//! never in the drop list and must survive schema bumps. New non-disposable
-//! tables are added with `CREATE TABLE IF NOT EXISTS` (no version bump) and any
-//! data reshaping is done with an explicit one-time migration.
+//! Most of what is lost then comes back by itself, fetched again from
+//! TIDAL. The plays do not: TIDAL has no "what did I play" to read back, so
+//! a change to the schema ends the history and the stats, and they begin
+//! again. That is the price of having no migration to write or get wrong,
+//! and the reason to change the schema seldom, and several things at once.
+//! It also de-risks running a young database engine: a file that cannot be
+//! read costs a cold start, like any other.
+
+pub mod plays;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -50,15 +56,94 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use turso::Builder;
 
-/// Bump to invalidate (drop + recreate) all cached tables.
-pub(crate) const SCHEMA_VERSION: i64 = 1;
+/// The schema: every table and index, as the statements that make them.
+///
+/// Changing anything here makes [`schema_version`] another number, and so
+/// starts every existing database afresh at its next start: see the
+/// [module](self). Times are Unix time; `accessed_at` and `updated_at` in
+/// seconds, `started_at` in milliseconds.
+const SCHEMA: &[&str] = &[
+    // A view's last answer from TIDAL, as JSON under a key.
+    "CREATE TABLE view_cache (
+        key         TEXT PRIMARY KEY,
+        payload     BLOB NOT NULL,
+        etag        TEXT,
+        bytes       INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL,
+        accessed_at INTEGER NOT NULL
+    )",
+    // Covers as downloaded, by URL.
+    "CREATE TABLE image (
+        url         TEXT PRIMARY KEY,
+        data        BLOB NOT NULL,
+        bytes       INTEGER NOT NULL,
+        accessed_at INTEGER NOT NULL
+    )",
+    // Eviction picks the least-recently-accessed row; without these it is a
+    // full table scan plus a sort of every cached blob, on every write.
+    "CREATE INDEX idx_view_cache_accessed_at ON view_cache (accessed_at)",
+    "CREATE INDEX idx_image_accessed_at ON image (accessed_at)",
+    // A track or video that was played, as it was when last played.
+    "CREATE TABLE track (
+        id            TEXT PRIMARY KEY,
+        title         TEXT NOT NULL,
+        duration_s    INTEGER NOT NULL,
+        track_number  INTEGER NOT NULL,
+        artist_id     TEXT,
+        artist_name   TEXT NOT NULL,
+        album_id      TEXT,
+        album_name    TEXT,
+        cover_url     TEXT,
+        explicit      INTEGER NOT NULL,
+        audio_quality TEXT,
+        is_video      INTEGER NOT NULL
+    )",
+    // One play: `track_id` is a `track.id`. All but the two that name the
+    // play may be NULL: `listened_ms` until the play ends, and for good if
+    // its end was not seen; the rest for the moment between a length that
+    // was written before its start, and that start. `utc_offset_s` is the
+    // listener's time zone when it started, so that the hour and the day of
+    // a play are those it was heard in. The `source_*` are NULL together
+    // for a play from no container. `quality` is what TIDAL served.
+    // `picked` is 1 if the user chose this very track, 0 if the queue
+    // brought it.
+    "CREATE TABLE play (
+        started_at    INTEGER NOT NULL,
+        track_id      TEXT NOT NULL,
+        listened_ms   INTEGER,
+        utc_offset_s  INTEGER,
+        source_kind   TEXT,
+        source_id     TEXT,
+        source_name   TEXT,
+        quality       TEXT,
+        picked        INTEGER,
+        PRIMARY KEY (started_at, track_id)
+    )",
+    // The plays of a track: the history's "when last", the most played.
+    "CREATE INDEX idx_play_track ON play (track_id, started_at)",
+];
+
+/// The number a database made by [`SCHEMA`] is stamped with: a hash of the
+/// statements (FNV-1a, 31 bits), in which any run of white space is one
+/// space, so that only a change to what they say changes it.
+pub(crate) fn schema_version() -> i64 {
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut feed = |byte: u8| hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    for statement in SCHEMA {
+        for word in statement.split_whitespace() {
+            word.bytes().for_each(&mut feed);
+            feed(b' ');
+        }
+        feed(b';');
+    }
+    i64::from(hash & 0x7fff_ffff)
+}
 
 /// Sentinel for "this table's live byte total hasn't been measured yet".
 const UNKNOWN_TOTAL: i64 = -1;
 
 /// A cache table kept under a byte budget by evicting its
-/// least-recently-accessed rows. (`play_history` has no budget: it is the one
-/// non-disposable table.)
+/// least-recently-accessed rows. (The plays have no budget.)
 #[derive(Clone, Copy)]
 enum Evicted {
     /// The `image` table: covers, by URL.
@@ -140,8 +225,9 @@ fn now_secs() -> i64 {
 impl Db {
     /// Open (or create) the cache database at `path`.
     ///
-    /// On a [`SCHEMA_VERSION`] mismatch the cached tables are dropped and
-    /// recreated. Pass `:memory:` for an ephemeral database (used in tests).
+    /// A database with another schema is emptied and made anew
+    /// ([`Self::init_schema`]). Pass `:memory:` for an ephemeral database
+    /// (used in tests).
     pub async fn open(path: &Path) -> turso::Result<Self> {
         let path_str = path.to_str().unwrap_or(":memory:");
         let db = Builder::new_local(path_str).build().await?;
@@ -151,75 +237,47 @@ impl Db {
         Ok(me)
     }
 
-    /// Create the tables. If the database was written with another
-    /// [`SCHEMA_VERSION`], the cached tables are dropped first and made anew;
-    /// `play_history` is never among them.
+    /// Make the tables, unless the database already has this schema.
+    ///
+    /// A database stamped with another [`schema_version`], or with none, is
+    /// started afresh: every table found in it is dropped, whatever it is
+    /// called, and [`SCHEMA`] is made. The stamp is written last, so a start
+    /// that was cut short is done again at the next.
     async fn init_schema(&self) -> turso::Result<()> {
         let conn = self.conn.lock().await;
 
-        let mut ver: i64 = 0;
+        let mut stamped: i64 = 0;
         {
             let mut rows = conn.query("PRAGMA user_version", ()).await?;
             if let Some(row) = rows.next().await? {
-                ver = row.get_value(0)?.as_integer().copied().unwrap_or(0);
+                stamped = row.get_value(0)?.as_integer().copied().unwrap_or(0);
             }
         }
-
-        if ver != SCHEMA_VERSION {
-            // `play_history` is intentionally absent: it has no server-side
-            // source and must never be dropped on a schema bump.
-            for t in ["view_cache", "image"] {
-                let _ = conn.execute(&format!("DROP TABLE IF EXISTS {t}"), ()).await;
-            }
+        let version = schema_version();
+        if stamped == version {
+            return Ok(());
         }
 
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS view_cache (
-                key         TEXT PRIMARY KEY,
-                payload     BLOB NOT NULL,
-                etag        TEXT,
-                bytes       INTEGER NOT NULL,
-                updated_at  INTEGER NOT NULL,
-                accessed_at INTEGER NOT NULL
-            )",
-            (),
-        )
-        .await?;
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS image (
-                url         TEXT PRIMARY KEY,
-                data        BLOB NOT NULL,
-                bytes       INTEGER NOT NULL,
-                accessed_at INTEGER NOT NULL
-            )",
-            (),
-        )
-        .await?;
-        // Eviction picks the least-recently-accessed row; without these it is a
-        // full table scan plus a sort of every cached blob, on every write.
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_view_cache_accessed_at ON view_cache (accessed_at)", ()).await?;
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_image_accessed_at ON image (accessed_at)", ()).await?;
-        // Non-disposable: one row per played track, deduped by `track_id`
-        // (move-to-front on replay), ordered by `played_at` (epoch millis).
-        // `entry` is the JSON-serialised `HistoryEntry`. Created unconditionally
-        // (no version bump) so existing databases gain it without losing data.
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS play_history (
-                track_id   TEXT PRIMARY KEY,
-                played_at  INTEGER NOT NULL,
-                entry      BLOB NOT NULL
-            )",
-            (),
-        )
-        .await?;
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_play_history_played_at
-                ON play_history (played_at DESC)",
-            (),
-        )
-        .await?;
-
-        conn.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), ()).await?;
+        let mut tables = Vec::new();
+        {
+            let listed = "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'";
+            let mut rows = conn.query(listed, ()).await?;
+            while let Some(row) = rows.next().await? {
+                if let Some(name) = row.get_value(0)?.as_text() {
+                    tables.push(name.clone());
+                }
+            }
+        }
+        if !tables.is_empty() {
+            tracing::info!("cache database has another schema ({stamped}, not {version}); starting it afresh");
+        }
+        for table in tables {
+            conn.execute(&format!("DROP TABLE \"{table}\""), ()).await?;
+        }
+        for statement in SCHEMA {
+            conn.execute(statement, ()).await?;
+        }
+        conn.execute(&format!("PRAGMA user_version = {version}"), ()).await?;
         Ok(())
     }
 
@@ -296,57 +354,6 @@ impl Db {
             return;
         }
         self.enforce_budget(&conn, Evicted::Image, data.len() as i64 - replaced, budget_bytes).await;
-    }
-
-    // ── play history ────────────────────────────────────────
-
-    /// Load every play-history entry blob, most-recent first. Each blob is a
-    /// JSON-serialised `HistoryEntry`; the caller deserialises (the cache layer
-    /// stays free of model types).
-    pub async fn get_play_history(&self) -> Vec<Vec<u8>> {
-        let conn = self.conn.lock().await;
-        let mut out = Vec::new();
-        let mut rows = match conn.query("SELECT entry FROM play_history ORDER BY played_at DESC", ()).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!("cache get_play_history failed: {e}");
-                return out;
-            }
-        };
-        while let Ok(Some(row)) = rows.next().await {
-            if let Some(blob) = row.get_value(0).ok().and_then(|v| v.as_blob().cloned()) {
-                out.push(blob);
-            }
-        }
-        out
-    }
-
-    /// Upsert a single play-history entry, deduping and moving-to-front by
-    /// `track_id`: a replay updates the row's `played_at` and `entry` in place
-    /// rather than appending a duplicate. O(1)-ish — no full-history rewrite.
-    pub async fn put_play_history(&self, track_id: &str, played_at_ms: i64, entry: &[u8]) {
-        let conn = self.conn.lock().await;
-        let res = conn
-            .execute(
-                "INSERT INTO play_history (track_id, played_at, entry)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(track_id) DO UPDATE SET
-                    played_at = excluded.played_at,
-                    entry = excluded.entry",
-                (track_id, played_at_ms, entry.to_vec()),
-            )
-            .await;
-        if let Err(e) = res {
-            tracing::warn!("cache put_play_history failed: {e}");
-        }
-    }
-
-    /// Delete all play-history rows.
-    pub async fn clear_play_history(&self) {
-        let conn = self.conn.lock().await;
-        if let Err(e) = conn.execute("DELETE FROM play_history", ()).await {
-            tracing::warn!("cache clear_play_history failed: {e}");
-        }
     }
 
     // ── eviction ────────────────────────────────────────────────────────
@@ -489,42 +496,65 @@ mod tests {
         assert!(db.get_image("https://x/2.jpg").await.is_some());
     }
 
-    #[tokio::test]
-    async fn play_history_orders_by_played_at_desc() {
-        let db = mem_db().await;
-        db.put_play_history("a", 100, b"entry-a").await;
-        db.put_play_history("b", 300, b"entry-b").await;
-        db.put_play_history("c", 200, b"entry-c").await;
-
-        let got = db.get_play_history().await;
-        // Most-recent first: b (300), c (200), a (100).
-        assert_eq!(got.len(), 3);
-        assert_eq!(got[0].as_slice(), b"entry-b");
-        assert_eq!(got[1].as_slice(), b"entry-c");
-        assert_eq!(got[2].as_slice(), b"entry-a");
+    /// The names of the tables in `db`.
+    async fn tables(db: &Db) -> Vec<String> {
+        let conn = db.conn.lock().await;
+        let mut names = Vec::new();
+        if let Ok(mut rows) = conn.query("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name", ()).await {
+            while let Ok(Some(row)) = rows.next().await {
+                names.extend(row.get_value(0).ok().and_then(|v| v.as_text().cloned()));
+            }
+        }
+        names
     }
 
     #[tokio::test]
-    async fn play_history_upsert_dedups_and_moves_to_front() {
+    async fn a_database_with_another_schema_is_started_afresh() {
         let db = mem_db().await;
-        db.put_play_history("a", 100, b"entry-a").await;
-        db.put_play_history("b", 200, b"entry-b").await;
-        // Replay "a" with a newer timestamp and refreshed payload.
-        db.put_play_history("a", 300, b"entry-a-v2").await;
+        db.put_view("library:albums", b"cached", None, 1_000).await;
+        {
+            // As a database left by another version: its stamp, a table this
+            // one never heard of, and a table of this name with other columns.
+            let conn = db.conn.lock().await;
+            for sql in [
+                "PRAGMA user_version = 1",
+                "CREATE TABLE play_history (track_id TEXT PRIMARY KEY, entry BLOB NOT NULL)",
+                "INSERT INTO play_history VALUES ('a', x'00')",
+                "DROP TABLE play",
+                "CREATE TABLE play (started_at INTEGER NOT NULL)",
+                "INSERT INTO play VALUES (1)",
+            ] {
+                assert!(conn.execute(sql, ()).await.is_ok(), "{sql}");
+            }
+        }
+        assert!(db.init_schema().await.is_ok());
 
-        let got = db.get_play_history().await;
-        // Still two rows (deduped by track_id), "a" now at the front.
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].as_slice(), b"entry-a-v2");
-        assert_eq!(got[1].as_slice(), b"entry-b");
+        assert_eq!(tables(&db).await, ["image", "play", "track", "view_cache"], "the stranger is gone");
+        assert!(db.get_view("library:albums").await.is_none(), "and what was cached");
+        // The table that had other columns has this schema's.
+        db.put_play_start(&plays::TrackRow { id: "a".into(), ..Default::default() }, &plays::PlayStart::default()).await;
+        assert_eq!(db.get_history().await.len(), 1);
     }
 
     #[tokio::test]
-    async fn play_history_clear_empties_the_table() {
+    async fn a_database_with_this_schema_keeps_what_is_in_it() {
         let db = mem_db().await;
-        db.put_play_history("a", 100, b"entry-a").await;
-        db.put_play_history("b", 200, b"entry-b").await;
-        db.clear_play_history().await;
-        assert!(db.get_play_history().await.is_empty());
+        db.put_view("library:albums", b"cached", None, 1_000).await;
+        db.put_play_start(&plays::TrackRow { id: "a".into(), ..Default::default() }, &plays::PlayStart::default()).await;
+        // As at the next start.
+        assert!(db.init_schema().await.is_ok());
+        assert_eq!(db.get_view("library:albums").await.as_deref(), Some(&b"cached"[..]));
+        assert_eq!(db.get_history().await.len(), 1);
+    }
+
+    /// The stamp is of what the statements say, not of how they are laid out.
+    #[test]
+    fn the_schemas_number_is_a_positive_stamp_no_old_database_has() {
+        let version = schema_version();
+        assert_eq!(version, schema_version());
+        // 0 is a database never stamped, 1 the stamp of the versions before
+        // there was this number.
+        assert!(version > 1);
+        assert!(version <= i64::from(i32::MAX), "it must fit `user_version`");
     }
 }

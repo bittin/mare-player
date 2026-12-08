@@ -108,6 +108,8 @@ impl cosmic::Application for AppModel {
             tidal_client: Arc::new(Mutex::new(client)),
             user_profile: None,
             play_history,
+            listening_stats: None,
+            picked_track_id: None,
             track_list_arc: Arc::from([]),
             history_filter_visible: false,
             history_filter_query: String::new(),
@@ -156,6 +158,7 @@ impl cosmic::Application for AppModel {
             current_lyric_index: None,
             now_playing_lyrics: None,
             now_playing_quality: None,
+            next_stream_quality: None,
             selected_credits_track: None,
             selected_track_credits: None,
             selected_detail_track: None,
@@ -672,6 +675,7 @@ impl cosmic::Application for AppModel {
             Message::ShowSearch => self.handle_show_search(),
             Message::ShowSettings => self.handle_show_settings(),
             Message::ShowHistory => self.handle_show_history(),
+            Message::ShowStats => self.handle_show_stats(),
             Message::ToggleHistoryFilter => {
                 self.history_filter_visible = !self.history_filter_visible;
                 if self.history_filter_visible {
@@ -841,6 +845,8 @@ impl cosmic::Application for AppModel {
                 self.handle_favorite_toggled(result);
                 Task::none()
             }
+            Message::ToggleFavoritePlaylist(uuid, title) => self.handle_toggle_favorite_playlist(uuid, title),
+            Message::FavoritePlaylistToggled(result) => self.handle_favorite_playlist_toggled(result),
             Message::ToggleFavoriteAlbum(album) => self.handle_toggle_favorite_album(album),
             Message::FavoriteAlbumToggled(result) => {
                 self.handle_favorite_album_toggled(result);
@@ -1000,7 +1006,7 @@ impl cosmic::Application for AppModel {
                         tracing::info!("cache database ready");
                         self.image_cache.set_db(db.clone());
                         self.cache_db = Some(db.clone());
-                        // Load persisted play history from the `play_history` table.
+                        // Load the play history the database holds.
                         return Task::perform(async move { crate::handlers::misc::load_play_history(&db).await }, |entries| {
                             cosmic::Action::App(Message::PlayHistoryLoaded(entries))
                         });
@@ -1030,10 +1036,19 @@ impl cosmic::Application for AppModel {
                 // happened during the brief window before the DB opened.
                 if self.play_history.is_empty() && !entries.is_empty() {
                     self.play_history.set_entries(entries);
-                    if self.view_state == crate::state::ViewState::History {
-                        self.rebuild_history_track_list();
-                    }
                 }
+                // The database is open now: what waited for it can be shown.
+                match self.view_state {
+                    crate::state::ViewState::History => {
+                        self.rebuild_history_track_list();
+                        Task::none()
+                    }
+                    crate::state::ViewState::Stats => self.load_stats(),
+                    _ => Task::none(),
+                }
+            }
+            Message::StatsLoaded(rows) => {
+                self.handle_stats_loaded(rows);
                 Task::none()
             }
 

@@ -152,13 +152,13 @@
 //!         app["app, state, messages"]
 //!     end
 //!     subgraph domain["Knows nothing of the UI"]
-//!         tidal["tidal: client, models, auth, MPRIS, history, play reports"]
+//!         tidal["tidal: client, models, auth, MPRIS, history, stats, play reports"]
 //!         playback["playback: the engine, the video window's handle"]
 //!         images["image_cache"]
 //!         update_check["update_check"]
 //!     end
 //!     subgraph base["Knows nothing of the rest"]
-//!         cache["cache: keys and bytes"]
+//!         cache["cache: keys and bytes, and the plays"]
 //!         audio["audio: the spectrum analyzer"]
 //!         config["config, helpers, logging, i18n"]
 //!     end
@@ -190,9 +190,12 @@
 //!   the model holds ([`AppModel::play_reporter`]).
 //! - **[`crate::playback`]** knows nothing of TIDAL. It is given a URI, a
 //!   gain in decibels and an analyzer to feed, and plays.
-//! - **[`crate::cache`]** knows nothing of anything: it stores bytes under
-//!   keys. Its callers serialise ([`crate::handlers::view_cache`],
-//!   [`crate::tidal::play_history`]).
+//! - **[`crate::cache`]** knows nothing of the rest. It stores bytes under
+//!   keys, which its callers serialise ([`crate::handlers::view_cache`]),
+//!   and it keeps the plays in two tables of its own, which it counts the
+//!   stats from ([`crate::cache::plays`]). What goes in and comes out of
+//!   those is texts and numbers: the handlers turn the player's types into
+//!   them and back ([`crate::handlers::misc`]).
 //!
 //! # The model
 //!
@@ -283,6 +286,7 @@
 //!         History
 //!         Mixes
 //!         Playlists
+//!         Stats
 //!         FavoriteTracks
 //!         Search
 //!         Settings
@@ -355,7 +359,9 @@
 //!   network. If the database cannot be opened, that stays so for the
 //!   session and a banner says it;
 //! - the play history arrives with the database. It is taken only if nothing
-//!   was played in the meantime ([`Message::PlayHistoryLoaded`]);
+//!   was played in the meantime ([`Message::PlayHistoryLoaded`]). The stats
+//!   are not read then: the database counts them when their view asks
+//!   ([`Message::StatsLoaded`]);
 //! - until [`Message::MprisServiceStarted`], there is no MPRIS handle and
 //!   [`AppModel::update_mpris_state`] does nothing.
 //!
@@ -440,7 +446,7 @@
 //!     settings["handlers: save_config"] <--> config[("COSMIC config: the settings")]
 //!     views["handlers: view_cache"] <--> vc[("cache.db: view_cache")]
 //!     images["image_cache"] <--> img[("cache.db: image")]
-//!     history["handlers: persist_play_history"] <--> ph[("cache.db: play_history")]
+//!     history["handlers: log_play_start"] <--> ph[("cache.db: track, play")]
 //!     images --> encoded[("Memory: covers as downloaded")]
 //!     loaded["handlers: ImageLoaded"] --> handles[("Memory: covers ready to draw")]
 //!     shot["handlers: screenshot"] --> pictures[("The Pictures folder")]
@@ -450,7 +456,7 @@
 //! |---|---|---|
 //! | The TIDAL session: tokens and who they are for | The system keyring, service `cosmic-applet-mare`, key `tidal_session` ([`AuthManager`](crate::tidal::auth::AuthManager)) | The sign-in. Nothing else |
 //! | The settings: quality, cache size, log level, volume, each list's order, the update check | COSMIC's config, under the application id, version 2 ([`Config`](crate::config::Config)) | The settings |
-//! | Last-seen views, covers, the play history | `~/.cache/cosmic-applet-mare/cache.db`, one embedded database ([`crate::cache`]) | The play history, which TIDAL cannot give back. The rest is fetched again |
+//! | Last-seen views, covers, and the plays | `~/.cache/cosmic-applet-mare/cache.db`, one embedded database ([`crate::cache`]) | The plays, and with them the history and the stats, which TIDAL cannot give back. The rest is fetched again |
 //! | Decoded covers | Memory: at most 1024 handles ([`AppModel::loaded_images`]), over the encoded bytes of a tenth of the disk budget ([`ImageCache`](crate::image_cache::ImageCache)) | Nothing |
 //! | Screenshots (Ctrl+Shift+S) | `~/Pictures/mare-player-<time>.png` | |
 //!
@@ -460,7 +466,12 @@
 //! |---|---|---|
 //! | `view_cache` | A view's last answer from TIDAL, as JSON, under keys such as `library:playlists`, `album:<id>:tracks`, `search:<query>` | [`VIEW_CACHE_BUDGET_BYTES`](crate::handlers::view_cache::VIEW_CACHE_BUDGET_BYTES) in all, [`MAX_VIEW_ENTRY_BYTES`](crate::handlers::view_cache::MAX_VIEW_ENTRY_BYTES) each; the least recently read goes first |
 //! | `image` | Covers as downloaded, by URL, and the 2×2 playlist covers made from them | The "image cache" setting, 200 MB unless changed; the least recently read goes first |
-//! | `play_history` | One row per track ever played, newest first | None. It is the one table a schema change never drops |
+//! | `track` | One row per track or video ever played, as it was when last played | None |
+//! | `play` | One row per play: when it started and in which time zone, of which track, how long it lasted once that is known, the album, playlist, mix or artist it was played from, the quality served, and whether the track was picked | None |
+//!
+//! The history is not a table: it is the tracks by their latest play. A
+//! database whose tables are not these is emptied and made anew
+//! ([`decisions`](crate::guide::decisions#the-database-can-be-lost-and-has-no-migrations)).
 //!
 //! Songs and videos are **not** kept anywhere: GStreamer streams them and
 //! nothing of them is written to disk.
@@ -535,7 +546,7 @@
 //! | [`crate::messages`] | [`Message`]: everything that can happen |
 //! | [`crate::handlers`] | What happens on each message: [`auth`](crate::handlers::auth), [`navigation`](crate::handlers::navigation), [`playback`](crate::handlers::playback), [`data`](crate::handlers::data), [`misc`](crate::handlers::misc), and the view cache's helpers ([`view_cache`](crate::handlers::view_cache)) |
 //! | [`crate::views`] | What each view looks like, the shared [`components`](crate::views::components), and the [`visualizer`](crate::views::visualizer) |
-//! | [`crate::tidal`] | Everything that speaks TIDAL, and what goes with a player: [`client`](crate::tidal::client), [`models`](crate::tidal::models), [`auth`](crate::tidal::auth), [`client_identity`](crate::tidal::client_identity), [`login_uri`](crate::tidal::login_uri), [`mpris`](crate::tidal::mpris), [`play_history`](crate::tidal::play_history), [`play_reporter`](crate::tidal::play_reporter), [`player`](crate::tidal::player) |
+//! | [`crate::tidal`] | Everything that speaks TIDAL, and what goes with a player: [`client`](crate::tidal::client), [`models`](crate::tidal::models), [`auth`](crate::tidal::auth), [`client_identity`](crate::tidal::client_identity), [`login_uri`](crate::tidal::login_uri), [`mpris`](crate::tidal::mpris), [`play_history`](crate::tidal::play_history), [`play_stats`](crate::tidal::play_stats), [`play_reporter`](crate::tidal::play_reporter), [`player`](crate::tidal::player) |
 //! | [`crate::playback`] | The GStreamer engine ([`MediaPlayer`](crate::playback::MediaPlayer)) and the handle to the video window ([`VideoWindowChild`](crate::playback::VideoWindowChild)) |
 //! | [`crate::audio`] | The spectrum analyzer the visualizer reads |
 //! | [`crate::cache`] | The embedded database |
@@ -575,70 +586,74 @@
 //!
 //! # What the program weighs
 //!
-//! The applet as installed is 58.1 MiB, of which 42.3 MiB is code (its
+//! The applet as installed is 58.7 MiB, of which 42.8 MiB is code (its
 //! `.text` section) and most of the rest is what the code reads rather
 //! than runs: tables, text, and other data that does not change. That was
-//! measured in December 2026, at version 0.3.9, and is a picture of that
-//! day: `just bloat-check` measures it as it is now, from a build that
-//! keeps the names `cargo bloat` tells one crate's code from another's by.
+//! measured in December 2026, a few changes after version 0.4.0, and is a
+//! picture of that day: `just bloat-check` measures it as it is now, from a
+//! build that keeps the names `cargo bloat` tells one crate's code from
+//! another's by.
 //!
 //! The code comes from some three hundred and sixty crates. Taken by what
 //! they are for:
 //!
 //! ```mermaid
 //! pie showData title The applet's code, by what it is for (% of .text)
-//!     "The cache database" : 22.9
-//!     "Maré itself" : 11.0
-//!     "Rust's standard library" : 9.2
-//!     "The web" : 9.1
-//!     "D-Bus" : 8.0
-//!     "Windows, Wayland and X11" : 8.0
-//!     "The toolkit" : 6.3
-//!     "Text" : 6.3
-//!     "Pictures" : 5.5
-//!     "Accessibility" : 2.5
-//!     "TIDAL" : 1.6
-//!     "Everything else" : 9.6
+//!     "The cache database" : 23.2
+//!     "Maré itself" : 11.7
+//!     "Rust's standard library" : 9.1
+//!     "The web" : 9.0
+//!     "D-Bus" : 8.3
+//!     "Windows, Wayland and X11" : 7.8
+//!     "The toolkit" : 6.1
+//!     "Text" : 5.9
+//!     "Pictures" : 5.1
+//!     "Accessibility" : 2.4
+//!     "TIDAL" : 1.5
+//!     "Everything else" : 9.9
 //! ```
 //!
 //! | What for | Share | The crates that are most of it, and the share of each |
 //! |---|---|---|
-//! | The cache database | 22.9% | `turso_core` 21.1, `turso_parser` 1.5 |
-//! | Maré itself | 11.0% | `cosmic_applet_mare` |
-//! | Rust's standard library | 9.2% | `std` |
-//! | The web: TLS, HTTP, and what runs the tasks | 9.1% | `aws_lc_sys` 3.0, `reqwest` 1.1, `rustls` 1.1, `h2` 0.8, `tokio` 0.7, `futures_util` 0.4, `hyper_util` 0.3 |
-//! | D-Bus: MPRIS, the keyring, the desktop's portals | 8.0% | `zbus` 6.6, `dbus` 0.5, `zvariant` 0.4 |
-//! | Windows, Wayland and X11 | 8.0% | `iced_winit` 1.6, `winit_wayland` 1.1, `winit_x11` 1.1, `wayland_client` 0.8, `clipboard_wayland` 0.5, `wayland_protocols` 0.5 |
-//! | The toolkit: libcosmic and iced | 6.3% | `cosmic` 1.3, `cosmic_theme` 1.3, `taffy` 0.7, `ron` 0.5, `cosmic_config` 0.5, `iced_widget` 0.5, `iced_tiny_skia` 0.3 |
-//! | Text: fonts, shaping, translations | 6.3% | `harfrust` 1.0, `skrifa` 0.9, `read_fonts` 0.7, `rustybuzz` 0.7, `cosmic_text` 0.5, `zeno` 0.4 |
-//! | Pictures: decoding them, and drawing SVG | 5.5% | `image` 1.0, `usvg` 0.9, `tiny_skia` 0.9, `zune_jpeg` 0.4, `image_webp` 0.4, `resvg` 0.3 |
-//! | Accessibility | 2.5% | `accesskit_unix` 1.9, `accesskit_consumer` 0.3 |
-//! | TIDAL | 1.6% | `tidlers` |
-//! | Everything else | 9.6% | The regex engine 2.2 (`regex_automata`, `regex_syntax`, `aho_corasick`), small crates none over 0.7, and the 2.5 that `cargo bloat` gives to no crate |
+//! | The cache database | 23.2% | `turso_core` 20.9, `turso_parser` 1.5, `icu_collator` 0.3 (which only it uses) |
+//! | Maré itself | 11.7% | `cosmic_applet_mare` |
+//! | Rust's standard library | 9.1% | `std` |
+//! | The web: TLS, HTTP, and what runs the tasks | 9.0% | `aws_lc_sys` 3.0, `rustls` 1.1, `reqwest` 1.1, `h2` 0.8, `tokio` 0.8, `futures_util` 0.3, `hyper_util` 0.3 |
+//! | D-Bus: MPRIS, the keyring, the desktop's portals | 8.3% | `zbus` 6.7, `dbus` 0.5, `zvariant` 0.4 |
+//! | Windows, Wayland and X11 | 7.8% | `iced_winit` 1.6, `winit_wayland` 1.1, `winit_x11` 1.0, `wayland_client` 0.8, `clipboard_wayland` 0.5, `wayland_protocols` 0.5, `x11rb_protocol` 0.3 |
+//! | The toolkit: libcosmic and iced | 6.1% | `cosmic_theme` 1.3, `cosmic` 1.3, `taffy` 0.7, `cosmic_config` 0.5, `ron` 0.5, `iced_widget` 0.4, `iced_graphics` 0.3 |
+//! | Text: fonts, shaping, translations | 5.9% | `harfrust` 1.0, `skrifa` 0.8, `read_fonts` 0.7, `rustybuzz` 0.7, `cosmic_text` 0.5, `zeno` 0.4, `ttf_parser` 0.3, `swash` 0.3 |
+//! | Pictures: decoding them, and drawing SVG | 5.1% | `usvg` 0.9, `tiny_skia` 0.9, `image` 0.9, `zune_jpeg` 0.4, `resvg` 0.4, `image_webp` 0.3 |
+//! | Accessibility | 2.4% | `accesskit_unix` 1.8, `accesskit_consumer` 0.3 |
+//! | TIDAL | 1.5% | `tidlers` |
+//! | Everything else | 9.9% | The regex engine 2.2 (`regex_automata`, `regex_syntax`, `aho_corasick`), small crates none over 0.6, and the 2.4 that `cargo bloat` gives to no crate |
 //!
-//! `just bloat-check` names the thirty largest crates; `cargo bloat
-//! --profile release-bloat --crates -n 0` names them all, which is what the
-//! shares above were added up from. They are `cargo bloat`'s best guess, as
-//! it says itself: code made from one crate's generics for another's types
-//! has no one owner.
+//! `just bloat-check` names the thirty largest crates, and `just
+//! bloat-shares` adds all of them up into the parts above: which crate is
+//! counted under which part is written down in `tools/bloat-shares`, so
+//! that the table can be measured again and not guessed at. The shares are
+//! `cargo bloat`'s best guess, as it says itself: code made from one
+//! crate's generics for another's types has no one owner.
 //!
 //! What stands out:
 //!
 //! - **The cache database is the largest single part**, more than a fifth
-//!   of the code and twice what Maré itself adds. It is a whole SQL engine,
-//!   and the cache asks little of it: three small tables
-//!   ([`crate::cache`]).
+//!   of the code and twice what Maré itself adds. It is a whole SQL engine.
+//!   The views and the covers ask little of it, two tables of bytes under
+//!   keys ([`crate::cache`]). The plays ask what it is for: two tables
+//!   that are joined, grouped and counted for the history and the stats
+//!   ([`crate::cache::plays`]).
 //! - **Playing music is next to nothing**, 0.1%: GStreamer is the system's,
 //!   loaded when the program runs, and no part of it. The spectrum
-//!   analyzer's FFT is another 0.3%.
+//!   analyzer's FFT is another 0.6%.
 //! - **About 2% is for X11** (`winit_x11`, `x11rb`, `x11_dl`), which an
 //!   applet in COSMIC's panel never uses.
 //!
-//! The standalone window is 64.1 MiB installed, with 46.8 MiB of code. The
-//! difference is drawing on the GPU, which only that build has: 8.4% of its
-//! code (`naga` 3.9, `wgpu_core` 2.1, `wgpu_hal` 1.1, `iced_wgpu` 0.5),
-//! about 4 MiB. Everything else is the same code in both, so each of the
-//! other shares is a little smaller there.
+//! The standalone window is 64.6 MiB installed, with 47.2 MiB of code. The
+//! difference is drawing on the GPU, which only that build has: 8.3% of its
+//! code (`naga` 3.9, `wgpu_core` 2.1, `wgpu_hal` 1.0, `iced_wgpu` 0.5,
+//! `wgpu` 0.3), about 4 MiB. Everything else is the same code in both, so
+//! each of the other shares is a little smaller there.
 
 #[allow(unused_imports)] // For the links above.
 use crate::messages::Message;

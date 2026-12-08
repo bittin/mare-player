@@ -210,3 +210,13 @@ credits-field-bpm = BPM
 tooltip-show-lyrics = 歌詞を表示
 tooltip-show-credits = クレジットを表示
 tooltip-back = 戻る（右クリックでホーム）
+
+# Listening stats (counted from the plays kept on this machine)
+stats = 統計
+stats-since = {$date} からここで再生
+stats-hours = 聴いた時間
+stats-clock = いつ聴いているか
+stats-most-played = 最も再生した曲
+stats-top-artists = 最も多く聴いたアーティスト
+stats-dives = 最も没頭した日
+stats-forgotten = 忘れられたお気に入り

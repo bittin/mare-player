@@ -29,6 +29,7 @@ use crate::tidal::models::{
 use crate::tidal::mpris::{MprisCommand, MprisHandle};
 use crate::tidal::play_history::PlayHistory;
 use crate::tidal::play_reporter::InProgressPlay;
+use crate::tidal::play_stats::ListeningStats;
 use crate::tidal::player::{NowPlaying, PlaybackState};
 use crate::views::visualizer::VisualizerState;
 use cosmic::widget::image::Handle;
@@ -416,6 +417,10 @@ pub struct AppModel {
     /// the subscription, both of which only advertise capability — see
     /// [`StreamQuality`](crate::tidal::models::StreamQuality).
     pub(crate) now_playing_quality: Option<crate::tidal::models::StreamQuality>,
+    /// What TIDAL served for the track staged for the next gapless
+    /// transition: it becomes [`Self::now_playing_quality`] when that track
+    /// starts. `None` when nothing is staged.
+    pub(crate) next_stream_quality: Option<crate::tidal::models::StreamQuality>,
     /// The track whose credits view is currently open.
     pub(crate) selected_credits_track: Option<Track>,
     /// Credits loaded for `selected_credits_track`.  `None` while loading;
@@ -582,6 +587,14 @@ pub struct AppModel {
     pub(crate) show_volume_popup: bool,
     /// Local play history (most-recently-played tracks, persisted to disk)
     pub(crate) play_history: PlayHistory,
+    /// What the stats view shows: counted by the database each time that
+    /// view is opened or come back to ([`AppModel::load_stats`]), with the
+    /// forgotten favourites added. `None` until the first answer.
+    pub(crate) listening_stats: Option<ListeningStats>,
+    /// The track the user last chose to play, by clicking it, until a play
+    /// starts: that play was picked if it is of this track, and brought by
+    /// the queue otherwise.
+    pub(crate) picked_track_id: Option<String>,
     /// The tracks of the active track-list view, rendered by
     /// [`AppModel::track_list`] (only the rows in view are built) and shared
     /// with `PlayTrackList`/`ShufflePlay` messages.
@@ -692,6 +705,8 @@ pub enum ViewState {
     History,
     /// Followed artists (Profiles) view
     Profiles,
+    /// Listening stats view (counted locally from the play history)
+    Stats,
     /// Settings view
     Settings,
     /// Share prompt dialog (track_id, track_title, album_id, album_title, is_video)

@@ -3,52 +3,31 @@
 //! Local play history for Maré Player.
 //!
 //! TIDAL's API does not expose a per-track "recently played" endpoint, so we
-//! maintain one locally.  Each time a track starts playing successfully its
-//! metadata is prepended to an ordered in-memory list and upserted as a single
-//! row into the cache database's `play_history` table.  Duplicates are
-//! collapsed: if the same track is played again it is moved to the front
-//! rather than appearing twice.
+//! maintain one locally. Every track or video that starts is a play, kept in
+//! the cache database ([`crate::cache::plays`]); the history is the tracks
+//! of those plays, each once, the latest played first.
+//!
+//! [`PlayHistory`] is that list in memory, for the history view and the
+//! main menu's count: read from the database when it opens, and kept in
+//! step as tracks start, so the view never waits for a query. It holds
+//! nothing the database does not. Duplicates are collapsed: a track played
+//! again moves to the front rather than appearing twice.
 //!
 //! The history is unbounded — every track ever played is retained.
 
-use serde::{Deserialize, Serialize};
-use tracing::warn;
-
 use crate::tidal::models::Track;
 
-/// A timestamped history entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A track of the history, and when it was last played.
+#[derive(Debug, Clone)]
 pub struct HistoryEntry {
     /// The track that was played.
     pub track: Track,
-    /// UTC timestamp (ISO-8601) of when playback started.
-    pub played_at: String,
+    /// When it last started, in Unix milliseconds. With the track, this
+    /// names that play in the database.
+    pub played_at_ms: i64,
 }
 
-impl HistoryEntry {
-    /// Parse [`played_at`](Self::played_at) (RFC-3339) into epoch milliseconds
-    /// for the `play_history` table's ordering column, falling back to the
-    /// current time if the stored string can't be parsed.
-    pub fn played_at_millis(&self) -> i64 {
-        chrono::DateTime::parse_from_rfc3339(&self.played_at)
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis())
-    }
-
-    /// Serialise this entry to JSON bytes, or `None` on failure.
-    ///
-    /// Used to persist one row into the cache database's `play_history` table.
-    pub fn to_json(&self) -> Option<Vec<u8>> {
-        serde_json::to_vec(self)
-            .map_err(|e| {
-                warn!("Failed to serialise play history entry: {}", e);
-                e
-            })
-            .ok()
-    }
-}
-
-/// Local play history backed by the API disk cache.
+/// The play history, in memory.
 #[derive(Debug, Clone, Default)]
 pub struct PlayHistory {
     /// Ordered list of history entries, most-recent first.
@@ -66,21 +45,17 @@ impl PlayHistory {
         self.entries = entries;
     }
 
-    /// Record a track as just-played.
+    /// Record a track as played at `played_at_ms`.
     ///
     /// The track is prepended to the list.  If the same track ID already
     /// exists anywhere in the list it is removed first (dedup / move-to-front).
     ///
-    /// **Does not** persist automatically — hand the entry to
-    /// [`Db::put_play_history`](crate::cache::Db::put_play_history) afterwards
-    /// when you have access to the cache.
-    pub fn record(&mut self, track: &Track) {
+    /// **Does not** persist: the play is written by
+    /// [`Db::put_play_start`](crate::cache::Db::put_play_start).
+    pub fn record(&mut self, track: &Track, played_at_ms: i64) {
         // Remove any previous occurrence of this track.
         self.entries.retain(|e| e.track.id != track.id);
-
-        let entry = HistoryEntry { track: track.clone(), played_at: chrono::Utc::now().to_rfc3339() };
-
-        self.entries.insert(0, entry);
+        self.entries.insert(0, HistoryEntry { track: track.clone(), played_at_ms });
     }
 
     /// The full ordered list of history entries (most-recent first).
@@ -105,8 +80,8 @@ impl PlayHistory {
 
     /// Remove all entries.
     ///
-    /// Call [`Db::clear_play_history`](crate::cache::Db::clear_play_history)
-    /// afterwards to persist the change.
+    /// Call [`Db::clear_plays`](crate::cache::Db::clear_plays) afterwards to
+    /// persist the change.
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -126,184 +101,93 @@ mod tests {
         }
     }
 
+    /// The ids in the history, most recent first.
+    fn ids(h: &PlayHistory) -> Vec<&str> {
+        h.entries().iter().map(|e| e.track.id.as_str()).collect()
+    }
+
     #[test]
     fn new_history_is_empty() {
-        let h = PlayHistory::new();
-        assert!(h.is_empty());
-        assert_eq!(h.len(), 0);
-        assert!(h.tracks().is_empty());
-        assert!(h.entries().is_empty());
+        for h in [PlayHistory::new(), PlayHistory::default()] {
+            assert!(h.is_empty());
+            assert_eq!(h.len(), 0);
+            assert!(h.tracks().is_empty());
+            assert!(h.entries().is_empty());
+        }
     }
 
     #[test]
-    fn default_history_is_empty() {
-        let h = PlayHistory::default();
-        assert!(h.is_empty());
-    }
-
-    #[test]
-    fn record_adds_to_front() {
+    fn record_adds_to_front_with_its_time() {
         let mut h = PlayHistory::new();
-        h.record(&make_track("1", "First"));
-        h.record(&make_track("2", "Second"));
-        h.record(&make_track("3", "Third"));
+        h.record(&make_track("1", "First"), 100);
+        h.record(&make_track("2", "Second"), 200);
 
-        let tracks = h.tracks();
-        assert_eq!(tracks.len(), 3);
-        assert_eq!(tracks[0].id, "3");
-        assert_eq!(tracks[1].id, "2");
-        assert_eq!(tracks[2].id, "1");
+        assert_eq!(h.len(), 2);
+        assert_eq!(ids(&h), ["2", "1"]);
+        assert_eq!(h.entries().iter().map(|e| e.played_at_ms).collect::<Vec<_>>(), [200, 100]);
+        assert_eq!(h.tracks().iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["Second", "First"]);
     }
 
     #[test]
     fn record_deduplicates_by_moving_to_front() {
         let mut h = PlayHistory::new();
-        h.record(&make_track("1", "First"));
-        h.record(&make_track("2", "Second"));
-        h.record(&make_track("3", "Third"));
+        h.record(&make_track("1", "First"), 100);
+        h.record(&make_track("2", "Second"), 200);
+        h.record(&make_track("3", "Third"), 300);
 
-        // Play track "1" again — it should move to the front.
-        h.record(&make_track("1", "First (replayed)"));
+        // Play track 1 again — should move to front, as it is now.
+        h.record(&make_track("1", "First, remastered"), 400);
 
-        let tracks = h.tracks();
-        assert_eq!(tracks.len(), 3);
-        assert_eq!(tracks[0].id, "1");
-        assert_eq!(tracks[0].title, "First (replayed)");
-        assert_eq!(tracks[1].id, "3");
-        assert_eq!(tracks[2].id, "2");
-    }
-
-    #[test]
-    fn record_does_not_cap_entries() {
-        let mut h = PlayHistory::new();
-        for i in 0..500 {
-            h.record(&make_track(&i.to_string(), &format!("Track {}", i)));
-        }
-        assert_eq!(h.len(), 500);
-
-        // Most recent should be the last one recorded.
-        assert_eq!(h.tracks()[0].id, "499");
-    }
-
-    #[test]
-    fn clear_empties_the_history() {
-        let mut h = PlayHistory::new();
-        h.record(&make_track("1", "First"));
-        h.record(&make_track("2", "Second"));
-        assert_eq!(h.len(), 2);
-
-        h.clear();
-        assert!(h.is_empty());
-        assert_eq!(h.len(), 0);
-    }
-
-    #[test]
-    fn entries_have_timestamps() {
-        let mut h = PlayHistory::new();
-        h.record(&make_track("1", "First"));
-
-        let entry = &h.entries()[0];
-        assert!(!entry.played_at.is_empty());
-        // Should be a valid RFC-3339 / ISO-8601 timestamp.
-        assert!(entry.played_at.contains('T'), "expected ISO-8601 timestamp, got: {}", entry.played_at);
-    }
-
-    #[test]
-    fn tracks_returns_cloned_vec() {
-        let mut h = PlayHistory::new();
-        h.record(&make_track("1", "First"));
-        h.record(&make_track("2", "Second"));
-
-        let tracks = h.tracks();
-        assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].id, "2");
-        assert_eq!(tracks[1].id, "1");
-    }
-
-    #[test]
-    fn serde_roundtrip() {
-        let mut h = PlayHistory::new();
-        h.record(&make_track("1", "First"));
-        h.record(&make_track("2", "Second"));
-
-        let json = serde_json::to_vec(&h.entries).expect("serialise");
-        let restored: Vec<HistoryEntry> = serde_json::from_slice(&json).expect("deserialise");
-
-        assert_eq!(restored.len(), 2);
-        assert_eq!(restored[0].track.id, "2");
-        assert_eq!(restored[1].track.id, "1");
-    }
-
-    #[test]
-    fn deserialise_empty_array() {
-        let json = b"[]";
-        let entries: Vec<HistoryEntry> = serde_json::from_slice(json).expect("deserialise empty");
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn deserialise_corrupt_data_falls_back() {
-        let bad = b"not valid json!!!";
-        let result: Result<Vec<HistoryEntry>, _> = serde_json::from_slice(bad);
-        assert!(result.is_err());
+        assert_eq!(ids(&h), ["1", "3", "2"]);
+        let front = h.entries().first();
+        assert_eq!(front.map(|e| (e.track.title.as_str(), e.played_at_ms)), Some(("First, remastered", 400)));
     }
 
     #[test]
     fn record_same_track_many_times_keeps_one() {
         let mut h = PlayHistory::new();
-        for i in 0..50 {
-            h.record(&make_track("same", &format!("Attempt {}", i)));
+        for at in 0..10 {
+            h.record(&make_track("same", "Same Track"), at);
         }
-        assert_eq!(h.len(), 1);
-        assert_eq!(h.tracks()[0].title, "Attempt 49");
+        assert_eq!(ids(&h), ["same"]);
     }
 
     #[test]
     fn interleaved_record_and_dedup() {
         let mut h = PlayHistory::new();
-        h.record(&make_track("a", "A"));
-        h.record(&make_track("b", "B"));
-        h.record(&make_track("a", "A2"));
-        h.record(&make_track("c", "C"));
-        h.record(&make_track("b", "B2"));
-
-        let tracks = h.tracks();
-        let ids: Vec<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["b", "c", "a"]);
-        assert_eq!(h.tracks()[0].title, "B2");
-        assert_eq!(h.tracks()[2].title, "A2");
+        for (at, id) in ["a", "b", "c", "b", "a"].into_iter().enumerate() {
+            h.record(&make_track(id, id), at as i64);
+        }
+        assert_eq!(ids(&h), ["a", "b", "c"]);
     }
 
     #[test]
-    fn entry_to_json_round_trips() {
+    fn record_does_not_cap_entries() {
         let mut h = PlayHistory::new();
-        h.record(&make_track("a", "A"));
-        let entry = &h.entries()[0];
-
-        let bytes = entry.to_json().expect("serialise");
-        let restored: HistoryEntry = serde_json::from_slice(&bytes).expect("deserialise");
-        assert_eq!(restored.track.id, "a");
-        assert_eq!(restored.played_at, entry.played_at);
+        // No upper bound — recording many tracks should keep them all.
+        for i in 0..5_000 {
+            h.record(&make_track(&i.to_string(), &format!("Track {}", i)), i);
+        }
+        assert_eq!(h.len(), 5_000);
+        assert_eq!(ids(&h).first(), Some(&"4999"));
+        assert_eq!(ids(&h).last(), Some(&"0"));
     }
 
     #[test]
-    fn played_at_millis_parses_rfc3339() {
-        let entry = HistoryEntry { track: make_track("a", "A"), played_at: "2021-02-26T00:00:00+00:00".to_string() };
-        // 2021-02-26T00:00:00Z == 1614297600 s == 1614297600000 ms.
-        assert_eq!(entry.played_at_millis(), 1_614_297_600_000);
-    }
-
-    #[test]
-    fn played_at_millis_falls_back_on_garbage() {
-        let entry = HistoryEntry { track: make_track("a", "A"), played_at: "not-a-timestamp".to_string() };
-        // Falls back to "now" rather than panicking; just assert it's positive.
-        assert!(entry.played_at_millis() > 0);
+    fn clear_empties_the_history() {
+        let mut h = PlayHistory::new();
+        h.record(&make_track("1", "A"), 1);
+        h.record(&make_track("2", "B"), 2);
+        h.clear();
+        assert!(h.is_empty());
     }
 
     #[test]
     fn set_entries_replaces_contents() {
         let mut h = PlayHistory::new();
-        h.record(&make_track("x", "X"));
+        h.record(&make_track("x", "X"), 1);
+        h.set_entries(vec![HistoryEntry { track: make_track("y", "Y"), played_at_ms: 9 }]);
+        assert_eq!(ids(&h), ["y"]);
         h.set_entries(Vec::new());
         assert!(h.is_empty());
     }

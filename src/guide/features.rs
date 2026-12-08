@@ -13,7 +13,7 @@
 //! - **The library:** [Collection lists](#collection-lists) ·
 //!   [An album](#an-album) · [An artist](#an-artist) ·
 //!   [Playlists](#playlists) · [Favourite tracks](#favourite-tracks) ·
-//!   [History](#history)
+//!   [History](#history) · [Stats](#stats)
 //! - **Finding music:** [Searching](#searching) · [Explore](#explore) ·
 //!   [The feed](#the-feed) · [Mixes and radio](#mixes-and-radio) ·
 //!   [A track's page](#a-tracks-page) · [Credits](#credits)
@@ -74,9 +74,9 @@
 //!
 //! # The main menu
 //!
-//! Eight rows in alphabetical order, most with how many they hold once that
+//! Nine rows in alphabetical order, most with how many they hold once that
 //! is known: Albums, Artists, Explore, Feed, History, Mixes & Radio,
-//! Playlists, Tracks. Above them, search and settings.
+//! Playlists, Stats, Tracks. Above them, search and settings.
 //!
 //! *Code:* [`AppModel::view_main`].
 //!
@@ -126,8 +126,10 @@
 //!
 //! # Playlists
 //!
-//! The list shows each playlist with a cover made of four of its covers.
-//! A playlist's page lists its tracks and music videos, in its order.
+//! The list holds the playlists the user made, each with a cover made of
+//! four of its covers, and the ones they made favourites, each with its own
+//! cover and its maker's name. A playlist's page lists its tracks and music
+//! videos, in its order.
 //!
 //! - **Adding.** The "+" in the now-playing bar or on a track's page opens
 //!   a picker: a form to make a new playlist, private unless made public,
@@ -135,6 +137,11 @@
 //!   takes the track. A track already in a playlist is not added twice.
 //! - **Deleting.** A playlist the user made can be deleted from its page,
 //!   after a confirmation.
+//! - **Favouriting.** Anyone else's playlist (found in a search, on an
+//!   Explore page, in the feed) has a heart on its page where the user's own
+//!   has the delete button. It puts the playlist in the list, dated by when
+//!   it was made a favourite, and takes it out again. A favourite cannot be
+//!   added to: the picker offers the user's own only.
 //!
 //! *Code:* [`AppModel::view_playlists`], [`AppModel::view_playlist_detail`],
 //! [`AppModel::view_add_to_playlist`],
@@ -157,8 +164,54 @@
 //! tracks are, playable, shuffled, and cleared by a button. It is kept on
 //! this machine and is not TIDAL's "Recently Played".
 //!
+//! What is kept is every play, not only the list: when each track started
+//! and for how long it was listened to, the album, playlist, mix or artist
+//! it was played from, the quality it was served in, and whether it was
+//! picked or came up in the queue. The history is the tracks of those
+//! plays, and the [stats](#stats) are counted from them; nothing shows
+//! what a play was from, its quality or whether it was picked yet.
+//! Clearing the history forgets the plays.
+//!
+//! A new version of the player whose database is laid out differently
+//! starts it afresh, and the history and the stats with it
+//! ([`decisions`](crate::guide::decisions#the-database-can-be-lost-and-has-no-migrations)).
+//!
 //! *Code:* [`AppModel::view_history`],
 //! [`crate::tidal::play_history`].
+//!
+//! # Stats
+//!
+//! What the plays add up to, counted by the database on this machine each
+//! time the view is opened. A streaming service counts such things on its
+//! servers; here nothing is sent anywhere to do it.
+//!
+//! - **The totals:** how many tracks, artists and albums were played here,
+//!   how many hours were listened, and since which day.
+//! - **When you listen:** a bar for each hour of the day, the busiest one
+//!   standing out. Pointing at a bar says its hour and its count.
+//! - **Most played:** the tracks played most often, once any was played
+//!   twice. They play as a list.
+//! - **Most explored artists:** those with the most different tracks played.
+//! - **Deepest dives:** the days most given to one artist, with how many of
+//!   their tracks.
+//! - **Forgotten favourites:** the hearted tracks not started here for a
+//!   month ([`FORGOTTEN_AFTER_DAYS`](crate::tidal::play_stats::FORGOTTEN_AFTER_DAYS)),
+//!   those never started here first. The first of them are listed
+//!   ([`FORGOTTEN_ROWS`](crate::views::stats::FORGOTTEN_ROWS)) and the
+//!   heading says how many there are; a row plays from there on, and the
+//!   shuffle button shuffles them all.
+//!
+//! An artist's row opens their page. A skip is not a play: the rule is the
+//! one by which a listen is reported to TIDAL
+//! ([`listen_counts`](crate::tidal::play_reporter::listen_counts)), and all
+//! but the hours listened and the forgotten favourites count by it. Hours
+//! and days are those of the time zone each play was heard in. What was
+//! played in TIDAL's own apps is not known here. What each number means is
+//! in [`crate::tidal::play_stats`], and the queries that count them in
+//! [`crate::cache::plays`].
+//!
+//! *Code:* [`AppModel::view_stats`], [`AppModel::load_stats`],
+//! [`Db::play_stats`](crate::cache::Db::play_stats).
 //!
 //! # Searching
 //!

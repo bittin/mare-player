@@ -219,3 +219,13 @@ credits-field-bpm = BPM
 tooltip-show-lyrics = Visa sångtext
 tooltip-show-credits = Visa medverkande
 tooltip-back = Tillbaka (högerklick för startskärmen)
+
+# Listening stats (counted from the plays kept on this machine)
+stats = Statistik
+stats-since = Spelat här sedan {$date}
+stats-hours = Timmar lyssnat
+stats-clock = När du lyssnar
+stats-most-played = Mest spelade
+stats-top-artists = Mest utforskade artister
+stats-dives = Djupaste dyken
+stats-forgotten = Bortglömda favoriter
