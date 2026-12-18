@@ -172,8 +172,8 @@
 //! mix or artist it was played from, the quality it was served in, and
 //! whether it was picked or came up in the queue. The history is the
 //! tracks of those that were not skips, and the [stats](#stats) are
-//! counted from them; nothing shows what a play was from, its quality or
-//! whether it was picked yet. Clearing the history forgets them all.
+//! counted from them; nothing shows a play's quality or whether it was
+//! picked yet. Clearing the history forgets them all.
 //!
 //! A new version of the player whose database is laid out differently
 //! starts it afresh, and the history and the stats with it
@@ -186,34 +186,86 @@
 //!
 //! What the plays add up to, counted by the database on this machine each
 //! time the view is opened. A streaming service counts such things on its
-//! servers; here nothing is sent anywhere to do it.
+//! servers; here nothing is sent anywhere to do it, with one exception:
+//! TIDAL is asked for the [genres](#the-genres) of the tracks played, by
+//! their ids.
+//!
+//! The view itself is short:
 //!
 //! - **The totals:** how many tracks, artists and albums were played here,
 //!   how many hours were listened, and since which day.
 //! - **When you listen:** a bar for each hour of the day, the busiest one
 //!   standing out. Pointing at a bar says its hour and its count.
+//! - **A row for each list** that has something in it
+//!   ([`StatsList`](crate::tidal::play_stats::StatsList)), which has a
+//!   drawing of what the list is of, says what leads it or how long it
+//!   is, and opens it as a page of its own. The covers are on the pages.
+//!
+//! The lists, of [`LIST_ROWS`](crate::tidal::play_stats::LIST_ROWS) rows
+//! at most:
+//!
 //! - **Most played:** the tracks played most often, once any was played
-//!   twice. They play as a list.
+//!   twice, each with its plays.
+//! - **Top artists** and **Top albums:** those played most often.
+//! - **Top genres:** the genres played most often, each with its plays
+//!   and how many tracks they were of ([below](#the-genres)).
+//! - **Played from:** the albums, playlists, mixes and artists' pages
+//!   that the most plays were started from. What was played from the
+//!   favourites, the history, search or a track's radio is not here.
 //! - **Most explored artists:** those with the most different tracks played.
 //! - **Deepest dives:** the days most given to one artist, with how many of
 //!   their tracks.
+//! - **Most skipped:** the tracks skipped at least twice, with their skips.
+//! - **Played often, not in favorites:** tracks played at least
+//!   [`NOT_FAVORITE_MIN_PLAYS`](crate::tidal::play_stats::NOT_FAVORITE_MIN_PLAYS)
+//!   times that are not hearted.
+//! - **Played often, not followed:** artists played at least
+//!   [`NOT_FOLLOWED_MIN_PLAYS`](crate::tidal::play_stats::NOT_FOLLOWED_MIN_PLAYS)
+//!   times who are not followed.
 //! - **Forgotten favourites:** the hearted tracks not played here for a
 //!   month ([`FORGOTTEN_AFTER_DAYS`](crate::tidal::play_stats::FORGOTTEN_AFTER_DAYS)),
-//!   those never played here first. The first of them are listed
-//!   ([`FORGOTTEN_ROWS`](crate::views::stats::FORGOTTEN_ROWS)) and the
-//!   heading says how many there are; a row plays from there on, and the
-//!   shuffle button shuffles them all.
+//!   those never played here first. This one is listed whole.
 //!
-//! An artist's row opens their page. A skip is not a play, here as in the
-//! history: the rule is the one by which a listen is reported to TIDAL
+//! A list of tracks plays from the row pressed and has a shuffle button;
+//! a row of any other list opens the page of what it names, but a genre's,
+//! which has no page. The last
+//! three lists set the plays against the collection, which is TIDAL's:
+//! with no favourite tracks, or nobody followed, there is nothing to set
+//! them against, and the list is not there.
+//!
+//! A skip is not a play, here as in the history: the rule is the one by
+//! which a listen is reported to TIDAL
 //! ([`listen_counts`](crate::tidal::play_reporter::listen_counts)), and all
-//! but the hours listened count by it. Hours and days are those of the
-//! time zone each play was heard in. What was played in TIDAL's own apps
-//! is not known here. What each number means is in
+//! but the hours listened and the most skipped count by it. Hours and days
+//! are those of the time zone each play was heard in. What was played in
+//! TIDAL's own apps is not known here. What each number means is in
 //! [`crate::tidal::play_stats`], and the queries that count them in
 //! [`crate::cache::plays`].
 //!
-//! *Code:* [`AppModel::view_stats`], [`AppModel::load_stats`],
+//! The stats are counted when the view is opened from the menu, and again
+//! when it or one of its lists is come back to: not while a list is on
+//! show, so that a row does not leave from under the pointer.
+//!
+//! ## The genres
+//!
+//! TIDAL does not send a track's genre with the track. So when the stats
+//! are counted, the genres of the tracks played that are not known yet
+//! are asked for, twenty tracks to a request, one request after the other
+//! ([`AppModel::load_track_genres`]); the row of the genres is there once
+//! the answers are. What was answered is kept with the cached views, so a
+//! track is asked about once: opening the stats for the first time with a
+//! long history asks for all of it, and later only for what was played
+//! since. Kept there, the genres can be evicted like any cached view, and
+//! are then asked for again.
+//!
+//! TIDAL names several genres for many tracks. A track counts for the
+//! first, which is the one it looks to be filed under; the others stray
+//! far. A track TIDAL names no genre for counts for none, and so does a
+//! video. The names are TIDAL's, in English. Nobody signed in, or no
+//! network: no genres, and the rest of the stats as ever.
+//!
+//! *Code:* [`AppModel::view_stats`], [`AppModel::view_stats_list`],
+//! [`AppModel::load_stats`],
 //! [`Db::play_stats`](crate::cache::Db::play_stats).
 //!
 //! # Searching
@@ -466,9 +518,10 @@
 //!   but the most frequent, at a level that fits how often each comes.
 //! - **Ctrl+Shift+S** saves a picture of the player's window to
 //!   `~/Pictures`.
-//! - **A debug build** marks itself on the main menu, and on `SIGUSR1`
-//!   samples itself for ten seconds and writes a flame graph to
-//!   `/tmp/mare-flamegraph.svg`.
+//! - **A debug build** marks itself on the main menu.
+//! - **A build with the `profiling` feature**, which the debug recipes of
+//!   the justfile make and no release is, on `SIGUSR1` samples itself for
+//!   ten seconds and writes a flame graph to `/tmp/mare-flamegraph.svg`.
 //!
 //! *Code:* `src/main.rs`, [`AppModel::handle_take_screenshot`].
 //!

@@ -464,7 +464,7 @@
 //!
 //! | Table | Holds | Limit |
 //! |---|---|---|
-//! | `view_cache` | A view's last answer from TIDAL, as JSON, under keys such as `library:playlists`, `album:<id>:tracks`, `search:<query>` | [`VIEW_CACHE_BUDGET_BYTES`](crate::handlers::view_cache::VIEW_CACHE_BUDGET_BYTES) in all, [`MAX_VIEW_ENTRY_BYTES`](crate::handlers::view_cache::MAX_VIEW_ENTRY_BYTES) each; the least recently read goes first |
+//! | `view_cache` | A view's last answer from TIDAL, as JSON, under keys such as `library:playlists`, `album:<id>:tracks`, `search:<query>`; and the genres of the tracks played, under [`TRACK_GENRES_KEY`](crate::handlers::navigation::TRACK_GENRES_KEY) | [`VIEW_CACHE_BUDGET_BYTES`](crate::handlers::view_cache::VIEW_CACHE_BUDGET_BYTES) in all, [`MAX_VIEW_ENTRY_BYTES`](crate::handlers::view_cache::MAX_VIEW_ENTRY_BYTES) each; the least recently read goes first |
 //! | `image` | Covers as downloaded, by URL, and the 2×2 playlist covers made from them | The "image cache" setting, 200 MB unless changed; the least recently read goes first |
 //! | `track` | One row per track or video ever played, as it was when last played | None |
 //! | `play` | One row per start, skips included: when it started and in which time zone, of which track, how long it lasted once that is known, the album, playlist, mix or artist it was played from, the quality served, and whether the track was picked | None |
@@ -582,7 +582,7 @@
 //! | `base64`, `serde_urlencoded` | A manifest as a `data:` URI; the authorize URL |
 //! | `dirs`, `open` | Where the cache and the pictures go; opening the sign-in page |
 //! | `parking_lot` | The lock around the spectrum analyzer |
-//! | `pprof`, `signal-hook` | The profiler of debug builds; not in a release |
+//! | `pprof`, `signal-hook` | The profiler: one samples and draws the flame graph, the other hears the `SIGUSR1` that starts it. Only with the `profiling` feature; not in a release |
 //!
 //! `mare-video-window` depends on `gstreamer` alone.
 //!

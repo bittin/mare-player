@@ -48,6 +48,9 @@ pub enum Message {
     PlayHistoryLoaded(Vec<crate::tidal::play_history::HistoryEntry>),
     /// The database has counted the stats the stats view asked for.
     StatsLoaded(crate::cache::plays::PlayStats),
+    /// The genres of the tracks played, as far as they are known now:
+    /// those kept from before, and those TIDAL was just asked for.
+    TrackGenresLoaded(crate::tidal::play_stats::TrackGenres),
     /// Configuration was updated
     UpdateConfig(Config),
 
@@ -85,6 +88,8 @@ pub enum Message {
     ShowHistory,
     /// Show the listening stats view
     ShowStats,
+    /// Open one of the lists of the stats, from the stats view
+    ShowStatsList(crate::tidal::play_stats::StatsList),
     /// Toggle the history search/filter bar visibility
     ToggleHistoryFilter,
     /// History filter query text changed (local client-side filter)

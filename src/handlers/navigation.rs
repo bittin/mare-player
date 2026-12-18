@@ -19,16 +19,72 @@ use cosmic::iced::platform_specific::shell::commands::popup::{destroy_popup, get
 use cosmic::iced::window::Id;
 use cosmic::prelude::*;
 use cosmic::widget::text_input;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::tidal::models::{Album, Track};
 
+use crate::fl;
 use crate::messages::Message;
 use crate::state::{AppModel, NavEntry, ViewState};
 use crate::views::components::LIST_SCROLL_ID;
 
 /// Static ID for the search input widget
 pub(crate) static SEARCH_INPUT_ID: LazyLock<cosmic::widget::Id> = LazyLock::new(|| cosmic::widget::Id::new("search-input"));
+
+/// The view cache's key for the genres of the tracks played
+/// ([`TrackGenres`](crate::tidal::play_stats::TrackGenres)). They are kept
+/// there because that table can take them as it is; one of their own would
+/// be a new schema, and start the plays afresh
+/// ([`crate::cache`]). Evicted, they are asked for again.
+pub(crate) const TRACK_GENRES_KEY: &str = "stats:track-genres";
+
+/// The genres `known`, and with them those of the tracks `unknown`: from
+/// what was kept the last time ([`TRACK_GENRES_KEY`]), and for the rest
+/// from TIDAL,
+/// [`GENRES_PER_REQUEST`](crate::tidal::client::GENRES_PER_REQUEST) tracks
+/// at a time, one request after the other. If TIDAL answered anything,
+/// all of them are kept for the next time.
+///
+/// A request that fails ends the asking, with what the ones before it
+/// answered: the rest is asked for when the stats are next counted. The
+/// client is held for one request at a time, so the rest of the player is
+/// not kept waiting for all of them.
+async fn find_track_genres(
+    db: Option<crate::cache::Db>,
+    client: Arc<tokio::sync::Mutex<crate::tidal::client::TidalAppClient>>,
+    known: crate::tidal::play_stats::TrackGenres,
+    unknown: Vec<String>,
+) -> crate::tidal::play_stats::TrackGenres {
+    let mut genres = known;
+    // Nothing known: this is the first asking since the player started,
+    // and what was kept has not been read yet.
+    if genres.is_empty()
+        && let Some(db) = &db
+        && let Some(kept) = db.get_view(TRACK_GENRES_KEY).await
+        && let Ok(kept) = serde_json::from_slice(&kept)
+    {
+        genres = kept;
+    }
+    let unknown: Vec<String> = unknown.into_iter().filter(|track_id| !genres.contains_key(track_id)).collect();
+    let mut answered = false;
+    for some in unknown.chunks(crate::tidal::client::GENRES_PER_REQUEST) {
+        let answer = client.lock().await.get_track_genres(some).await;
+        match answer {
+            Ok(found) => {
+                genres.extend(found);
+                answered = true;
+            }
+            Err(e) => {
+                tracing::debug!("the genres were not all found: {e}");
+                break;
+            }
+        }
+    }
+    if answered {
+        drop(crate::handlers::view_cache::cache_put(db, TRACK_GENRES_KEY, &genres));
+    }
+    genres
+}
 
 impl AppModel {
     /// Rebuild the virtual track list for the history view, applying the
@@ -52,42 +108,120 @@ impl AppModel {
     }
 
     /// Ask the database to count the stats again, and meanwhile bring the
-    /// forgotten favourites up to date, which need no asking.
+    /// lists that are set against the collection up to date, which need no
+    /// asking.
     ///
-    /// Called when the stats view is opened or come back to, and when the
-    /// database opens while it is on show. Not on every track played: the
-    /// lists are played from, and a row should not leave one under the
-    /// pointer. With no database open there is nothing to count: the view
-    /// is given empty stats, not left waiting.
+    /// Called when the stats view or one of its lists is opened from the
+    /// menu or come back to, and when the database opens while one is on
+    /// show. Not on every track played: the lists are played from, and a
+    /// row should not leave one under the pointer. With no database open
+    /// there is nothing to count: the view is given empty stats, not left
+    /// waiting.
     pub(crate) fn load_stats(&mut self) -> Task<cosmic::Action<Message>> {
         let Some(db) = self.cache_db.clone() else {
             self.listening_stats.get_or_insert_default();
-            self.refresh_forgotten_favorites();
+            self.refresh_stats_of_collection();
             return Task::none();
         };
-        self.refresh_forgotten_favorites();
+        self.refresh_stats_of_collection();
         let limits = crate::handlers::misc::stats_limits();
         Task::perform(async move { db.play_stats(limits).await }, |rows| cosmic::Action::App(Message::StatsLoaded(rows)))
     }
 
     /// The database has counted the stats: they are what the view shows,
-    /// with the forgotten favourites as they are now.
+    /// with the lists set against the collection as it is now.
     pub(crate) fn handle_stats_loaded(&mut self, rows: crate::cache::plays::PlayStats) {
         self.listening_stats = Some(crate::handlers::misc::stats_from_rows(rows));
-        self.refresh_forgotten_favorites();
+        self.refresh_stats_of_collection();
+        self.count_genres();
     }
 
-    /// Work out the forgotten favourites again, from the history and the
-    /// favourite tracks as they are now, both of which the model holds.
-    /// Nothing to do before the first stats have arrived.
-    pub(crate) fn refresh_forgotten_favorites(&mut self) {
+    /// Count the stats' genres from the plays the database last counted
+    /// and the genres known now.
+    fn count_genres(&mut self) {
         if let Some(stats) = self.listening_stats.as_mut() {
-            stats.forgotten = crate::tidal::play_stats::forgotten_favorites(
-                self.play_history.entries(),
-                &self.user_favorite_tracks,
-                chrono::Utc::now().timestamp_millis(),
-            );
+            stats.top_genres = crate::tidal::play_stats::top_genres(&stats.track_plays, &self.track_genres);
         }
+    }
+
+    /// Find out the genres of the tracks played whose genre is not known
+    /// ([`find_track_genres`]), which
+    /// [`Self::handle_track_genres_loaded`] is then given.
+    ///
+    /// Called when the database has counted the stats. Nothing is asked
+    /// when every track's genre is known, or while they are being asked
+    /// for.
+    pub(crate) fn load_track_genres(&mut self) -> Task<cosmic::Action<Message>> {
+        let Some(stats) = self.listening_stats.as_ref() else {
+            return Task::none();
+        };
+        let unknown = crate::tidal::play_stats::tracks_without_genre(&stats.track_plays, &self.track_genres);
+        if unknown.is_empty() || self.track_genres_loading {
+            return Task::none();
+        }
+        self.track_genres_loading = true;
+        let (db, client) = (self.cache_db.clone(), self.tidal_client.clone());
+        let known = self.track_genres.clone();
+        Task::perform(find_track_genres(db, client, known, unknown), |genres| {
+            cosmic::Action::App(Message::TrackGenresLoaded(genres))
+        })
+    }
+
+    /// More genres are known: count the stats' genres again.
+    pub(crate) fn handle_track_genres_loaded(&mut self, genres: crate::tidal::play_stats::TrackGenres) {
+        self.track_genres_loading = false;
+        self.track_genres = genres;
+        self.count_genres();
+    }
+
+    /// Work out again the lists of the stats that set the plays against
+    /// the collection: the forgotten favourites, the tracks played often
+    /// that are no favourites, and the artists played often who are not
+    /// followed. All they take the model holds: the history, the
+    /// favourite tracks, the followed artists, and the most played as the
+    /// database last counted them. If one of the stats' lists is on show,
+    /// its rows are made again. Nothing to do before the first stats have
+    /// arrived.
+    pub(crate) fn refresh_stats_of_collection(&mut self) {
+        use crate::tidal::play_stats::{forgotten_favorites, not_favorites, not_followed};
+        let Some(stats) = self.listening_stats.as_mut() else {
+            return;
+        };
+        stats.forgotten =
+            forgotten_favorites(self.play_history.entries(), &self.user_favorite_tracks, chrono::Utc::now().timestamp_millis());
+        stats.not_favorites = not_favorites(&stats.candidates.tracks, &self.favorite_track_ids);
+        stats.not_followed = not_followed(&stats.candidates.artists, &self.followed_artist_ids);
+        if let ViewState::StatsList(list) = self.view_state {
+            self.rebuild_stats_track_list(list);
+        }
+    }
+
+    /// Make the virtual track list of one of the stats' lists, if it is a
+    /// list of tracks, with what is said under each: its artist and, for a
+    /// ranking, the plays or skips that ranked it. A list of something
+    /// else has no tracks, and is drawn from the stats themselves.
+    pub(crate) fn rebuild_stats_track_list(&mut self, list: crate::tidal::play_stats::StatsList) {
+        use crate::tidal::play_stats::{ListTracks, StatsList};
+        let Some(ListTracks { tracks, counts }) = self.listening_stats.as_ref().and_then(|stats| stats.tracks(list)) else {
+            self.track_list_arc = Arc::from([]);
+            self.stats_list_notes = None;
+            return;
+        };
+        self.stats_list_notes = counts.map(|counts| {
+            tracks
+                .iter()
+                .zip(counts.iter().copied())
+                .map(|(track, count)| {
+                    let counted = if list == StatsList::Skipped {
+                        fl!("skip-count", count = count)
+                    } else {
+                        fl!("play-count", count = count)
+                    };
+                    format!("{} · {counted}", track.artist_name)
+                })
+                .collect()
+        });
+        self.track_list_arc = Arc::clone(tracks);
     }
 
     /// Rebuild the virtual track list for the favorite tracks view, in the
@@ -332,6 +466,15 @@ impl AppModel {
         self.clear_nav();
         self.view_state = ViewState::Stats;
         self.load_stats()
+    }
+
+    /// Open one of the lists of the stats, from the stats view. It shows
+    /// what was counted when that view was opened: nothing is counted
+    /// again until it is come back to.
+    pub fn handle_show_stats_list(&mut self, list: crate::tidal::play_stats::StatsList) {
+        self.push_nav();
+        self.view_state = ViewState::StatsList(list);
+        self.rebuild_stats_track_list(list);
     }
 
     /// Handle show play history view
@@ -703,7 +846,7 @@ impl AppModel {
             // playlist detail where tracks were freshly cached).
             ViewState::Playlists => Task::done(cosmic::Action::App(Message::GeneratePlaylistThumbnails)),
             // What was played while away is counted on the way back.
-            ViewState::Stats => self.load_stats(),
+            ViewState::Stats | ViewState::StatsList(_) => self.load_stats(),
             _ => Task::none(),
         };
         self.view_state = target;
@@ -759,6 +902,7 @@ impl AppModel {
                 self.rebuild_artist_rows();
             }
             ViewState::History => self.rebuild_history_track_list(),
+            ViewState::StatsList(list) => self.rebuild_stats_track_list(*list),
             ViewState::FavoriteTracks => self.rebuild_favorites_track_list(),
             ViewState::Albums => self.rebuild_albums_content(),
             ViewState::Mixes => self.rebuild_mixes_content(),
@@ -774,6 +918,7 @@ impl AppModel {
 
 #[cfg(test)]
 mod tests {
+    use crate::fl;
     use crate::messages::Message;
     use crate::state::{AppModel, NavEntry, ViewState};
     use crate::tidal::models::{Album, Track};
@@ -872,6 +1017,168 @@ mod tests {
         // An answer that says nothing was played is an answer.
         app.handle_stats_loaded(PlayStats::default());
         assert!(app.listening_stats.as_ref().is_some_and(|stats| stats.is_empty()));
+    }
+
+    /// The genres are asked for once the plays are counted, for the tracks
+    /// whose genre is not known, and counted from what is known.
+    #[tokio::test]
+    async fn the_genres_are_asked_for_when_some_are_not_known_and_counted_when_they_are() {
+        use super::{TRACK_GENRES_KEY, find_track_genres};
+        use crate::cache::plays::PlayStart;
+        use crate::handlers::misc::{stats_limits, track_row};
+        use crate::tidal::play_stats::{StatsList, TrackGenres};
+        let (mut app, startup) = AppModel::init(cosmic::Core::default(), ());
+        drop(startup);
+        let Ok(db) = crate::cache::Db::open(std::path::Path::new(":memory:")).await else {
+            panic!("no database");
+        };
+        app.cache_db = Some(db.clone());
+        let genre = |name: &str| Some(name.to_string());
+
+        // Before the stats are counted, and with nothing played, there is
+        // nothing to ask about.
+        assert_eq!(app.load_track_genres().units(), 0);
+        app.handle_stats_loaded(db.play_stats(stats_limits()).await);
+        assert_eq!(app.load_track_genres().units(), 0);
+        assert!(!app.track_genres_loading);
+
+        for (at, id) in ["a", "b", "b"].into_iter().enumerate() {
+            let track = Track { id: id.into(), duration: 200, ..Default::default() };
+            db.put_play_start(&track_row(&track), &PlayStart { started_at_ms: at as i64, ..PlayStart::default() }).await;
+        }
+        assert!(app.update(Message::StatsLoaded(db.play_stats(stats_limits()).await)).units() > 0, "two tracks to ask about");
+        assert!(app.track_genres_loading);
+        assert_eq!(app.load_track_genres().units(), 0, "not twice at once");
+        let len = |app: &AppModel| app.listening_stats.as_ref().map(|stats| stats.len(StatsList::Genres));
+        assert_eq!(len(&app), Some(0));
+
+        // One of the two is known now: it is counted, and the other is
+        // asked about when the stats are next counted.
+        drop(app.update(Message::TrackGenresLoaded([("b".to_string(), genre("Krautrock"))].into())));
+        let ranked = |app: &AppModel| -> Vec<(String, u32, u32)> {
+            let stats = app.listening_stats.as_ref();
+            stats
+                .into_iter()
+                .flat_map(|stats| &stats.top_genres)
+                .map(|genre| (genre.name.clone(), genre.plays, genre.tracks))
+                .collect()
+        };
+        assert_eq!(ranked(&app), [("Krautrock".to_string(), 2, 1)]);
+        assert!(app.update(Message::StatsLoaded(db.play_stats(stats_limits()).await)).units() > 0);
+        assert_eq!(ranked(&app), [("Krautrock".to_string(), 2, 1)], "what is known is counted while the rest is asked for");
+
+        // Both known, one with no genre: there is nothing left to ask.
+        let all: TrackGenres = [("a".to_string(), None), ("b".to_string(), genre("Krautrock"))].into();
+        app.handle_track_genres_loaded(all.clone());
+        assert_eq!(app.update(Message::StatsLoaded(db.play_stats(stats_limits()).await)).units(), 0);
+
+        // What was kept is read before TIDAL is asked, and nobody is signed
+        // in to ask as: the answer is what was kept, and what was known.
+        let kept: TrackGenres = [("c".to_string(), genre("Jazz"))].into();
+        let written = crate::handlers::view_cache::cache_put(Some(db.clone()), TRACK_GENRES_KEY, &kept);
+        if let Some(written) = written {
+            written.await.expect("the genres are written");
+        }
+        let unknown = vec!["c".to_string(), "d".to_string()];
+        let found = find_track_genres(Some(db.clone()), app.tidal_client.clone(), TrackGenres::new(), unknown.clone()).await;
+        assert_eq!(found, kept);
+        let found = find_track_genres(Some(db), app.tidal_client.clone(), all.clone(), unknown).await;
+        assert_eq!(found, all, "with some known, what was kept was read before");
+    }
+
+    /// A list of the stats is a page under the stats view: it shows what
+    /// that view counted, is counted again when it is come back to, and
+    /// follows the collection while it is on show.
+    #[tokio::test]
+    async fn a_list_of_the_stats_is_a_page_under_them_with_its_tracks_and_what_ranked_them() {
+        use crate::cache::plays::PlayStart;
+        use crate::handlers::misc::{stats_limits, track_row};
+        use crate::tidal::play_stats::StatsList;
+        let (mut app, startup) = AppModel::init(cosmic::Core::default(), ());
+        drop(startup);
+        let track = |id: &str| Track {
+            id: id.into(),
+            artist_id: Some("can".into()),
+            artist_name: "Can".into(),
+            duration: 200,
+            ..Default::default()
+        };
+        app.play_history.clear();
+        let Ok(db) = crate::cache::Db::open(std::path::Path::new(":memory:")).await else {
+            panic!("no database");
+        };
+        app.cache_db = Some(db.clone());
+        // "often" was played four times, "twice" twice, and "skipped"
+        // was skipped three times.
+        let mut at_ms = 0;
+        for (id, times, listened_ms) in [("often", 4, 200_000), ("twice", 2, 200_000), ("skipped", 3, 1_000)] {
+            for _ in 0..times {
+                at_ms += 1;
+                db.put_play_start(&track_row(&track(id)), &PlayStart { started_at_ms: at_ms, ..PlayStart::default() }).await;
+                db.put_play_length(id, at_ms, listened_ms).await;
+            }
+        }
+        drop(app.handle_favorite_tracks_loaded(Ok(vec![track("twice"), track("never-played")])));
+        drop(app.handle_show_stats());
+        app.handle_stats_loaded(db.play_stats(stats_limits()).await);
+        let shown = |app: &AppModel| -> (Vec<String>, Option<Vec<String>>) {
+            (
+                app.track_list_arc.iter().map(|track| track.id.clone()).collect(),
+                app.stats_list_notes.as_ref().map(|notes| notes.to_vec()),
+            )
+        };
+        let said = |notes: &[String]| Some(notes.to_vec());
+
+        // Opened from the stats view, which is what Back goes to. Nothing
+        // is counted again for it.
+        assert_eq!(app.update(Message::ShowStatsList(StatsList::MostPlayed)).units(), 0);
+        assert_eq!(app.view_state, ViewState::StatsList(StatsList::MostPlayed));
+        assert_eq!(app.nav_stack.last().map(|entry| entry.view.clone()), Some(ViewState::Stats));
+        let plays = |count: u32| format!("Can · {}", fl!("play-count", count = count));
+        assert_eq!(shown(&app), (vec!["often".into(), "twice".into()], said(&[plays(4), plays(2)])));
+
+        // Back at the stats, they are counted again, and so they are when
+        // a list is come back to.
+        assert!(app.handle_navigate_back().units() > 0);
+        assert_eq!(app.view_state, ViewState::Stats);
+        app.handle_show_stats_list(StatsList::Skipped);
+        assert_eq!(shown(&app), (vec!["skipped".into()], said(&[format!("Can · {}", fl!("skip-count", count = 3_u32))])));
+        app.push_nav();
+        app.view_state = ViewState::ArtistDetail;
+        app.set_track_list(vec![track("the-artists-own")]);
+        assert!(app.handle_navigate_back().units() > 0);
+        assert_eq!(app.view_state, ViewState::StatsList(StatsList::Skipped));
+        assert_eq!(shown(&app).0, ["skipped"], "with its own rows again");
+        drop(app.handle_navigate_back());
+
+        // Played four times and no favourite; the favourites say nothing
+        // of what ranked them.
+        app.handle_show_stats_list(StatsList::NotFavorites);
+        assert_eq!(shown(&app), (vec!["often".into()], said(&[plays(4)])));
+        drop(app.handle_navigate_back());
+        app.handle_show_stats_list(StatsList::Forgotten);
+        assert_eq!(shown(&app), (vec!["twice".into(), "never-played".into()], None));
+
+        // The favourites arriving while a list is on show make its rows
+        // again.
+        drop(app.handle_favorite_tracks_loaded(Ok(vec![track("never-played")])));
+        assert_eq!(shown(&app).0, ["never-played"]);
+        drop(app.handle_navigate_back());
+
+        // A list of artists has no tracks: it is drawn from the stats.
+        app.handle_show_stats_list(StatsList::TopArtists);
+        assert_eq!(shown(&app), (Vec::new(), None));
+        // Nobody is followed, so nobody is said not to be; once somebody
+        // else is, the artist played nine times is.
+        assert_eq!(app.listening_stats.as_ref().map(|stats| stats.not_followed.len()), Some(0));
+        let followed = crate::tidal::models::Artist { id: "air".into(), ..Default::default() };
+        drop(app.handle_profiles_loaded(Ok(vec![followed])));
+        let not_followed: Vec<(String, u32)> = app
+            .listening_stats
+            .iter()
+            .flat_map(|stats| stats.not_followed.iter().map(|artist| (artist.artist_id.clone(), artist.plays)))
+            .collect();
+        assert_eq!(not_followed, [("can".to_string(), 6)]);
     }
 
     #[tokio::test]
